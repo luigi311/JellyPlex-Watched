@@ -226,7 +226,10 @@ def _patch_legacy_plex_token(data: dict[str, Any], tokens: list[str]) -> None:
     if len(plex_servers) != 1:
         raise ValueError(
             "legacy PLEX_TOKEN without PLEX_BASEURL requires exactly one "
-            f"configured Plex server; found {len(plex_servers)}"
+            f"configured Plex server in config.yaml; found "
+            f"{len(plex_servers)}. Add a Plex server entry (baseurl plus "
+            "token or account credentials) to your YAML config so the token "
+            "has a target server, or set PLEX_BASEURL alongside PLEX_TOKEN."
         )
 
     entry = plex_servers[0]

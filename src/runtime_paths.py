@@ -49,6 +49,11 @@ def _resolve_runtime_file(path: Path) -> Path:
 
 
 def _runtime_files() -> tuple[Path, ...]:
+    # The entrypoint runs this pass as root *before* dropping privileges, so it
+    # must not auto-migrate: _migrate_env_to_yaml writes config.yaml with
+    # 0o600 perms as root, which the unprivileged app process could not read.
+    # Migration runs in main.py after `gosu` (default auto_migrate=True); both
+    # passes otherwise call load_settings with identical behavior here.
     settings = load_settings(auto_migrate=False)
     paths = (
         _resolve_runtime_file(settings.log_file),

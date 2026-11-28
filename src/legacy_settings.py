@@ -197,6 +197,12 @@ def _parse_dict_mapping(v: str | None) -> dict[str, str]:
             continue
         left, _, right = chunk.partition(":")
         pairs[left.strip()] = right.strip()
+    if not pairs and s:
+        logger.warning(
+            "Could not parse mapping value {!r}: not valid JSON or legacy "
+            "'name:alias' pairs; treating as empty and dropping all identities.",
+            v,
+        )
     return pairs
 
 
