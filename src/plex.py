@@ -21,6 +21,7 @@ from src.progress import ProgressLogger
 from src.settings import AppSettings, PlexSettings
 from src.watched import (
     STATE_ENV,
+    WATCHED_TIME_THRESHOLD_MS,
     LibraryData,
     MediaIdentifiers,
     MediaItem,
@@ -336,8 +337,10 @@ class Plex:
                     )
                     if (
                         video.isWatched
-                        or video.viewOffset >= 60000
-                        or was_previously_watched(video_item, self.env)
+                        or video.viewOffset >= WATCHED_TIME_THRESHOLD_MS
+                        or was_previously_watched(
+                            video_item, self.env, self.server_settings.name
+                        )
                     ):
                         watched.movies.append(video_item)
                     progress.update(index)
@@ -377,8 +380,10 @@ class Plex:
                         )
                         if (
                             episode.isWatched
-                            or episode.viewOffset >= 60_000
-                            or was_previously_watched(episode_item, self.env)
+                            or episode.viewOffset >= WATCHED_TIME_THRESHOLD_MS
+                            or was_previously_watched(
+                                episode_item, self.env, self.server_settings.name
+                            )
                         ):
                             episode_mediaitem.append(episode_item)
 
@@ -579,8 +584,10 @@ class Plex:
                         )
                         if not (
                             item.status.completed
-                            or item.status.time >= 60_000
-                            or was_previously_watched(item, self.env)
+                            or item.status.time >= WATCHED_TIME_THRESHOLD_MS
+                            or was_previously_watched(
+                                item, self.env, self.server_settings.name
+                            )
                         ):
                             item = item.model_copy(
                                 update={
@@ -642,8 +649,10 @@ class Plex:
                                 watched_episode_count += 1
                             if not (
                                 item.status.completed
-                                or item.status.time >= 60_000
-                                or was_previously_watched(item, self.env)
+                                or item.status.time >= WATCHED_TIME_THRESHOLD_MS
+                                or was_previously_watched(
+                                    item, self.env, self.server_settings.name
+                                )
                             ):
                                 item = item.model_copy(
                                     update={
