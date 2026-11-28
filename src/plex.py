@@ -120,7 +120,10 @@ def get_mediaitem(
             item, generate_guids, generate_locations
         ),
         status=WatchedStatus(
-            completed=actually_completed, time=item.viewOffset, viewed_date=viewed_date
+            completed=actually_completed,
+            time=item.viewOffset,
+            viewed_date=viewed_date,
+            played=bool(completed),
         ),
     )
 
@@ -540,6 +543,8 @@ class Plex:
                             msg = f"Plex: {plex_movie.title} as partially watched for {floor(stored_movie.status.time / 60_000)} minutes for {user.title} in {library_name}"
                             if not dryrun:
                                 try:
+                                    if stored_movie.status.played and not plex_movie.isPlayed:
+                                        plex_movie.markWatched()
                                     plex_movie.updateTimeline(stored_movie.status.time)
                                 except Exception as e:  # noqa: BLE001 - Keep SDK discovery and write failures local to this batch.
                                     logger.error(
@@ -692,6 +697,8 @@ class Plex:
                                         msg = f"Plex: {plex_show.title} {plex_episode.title} as partially watched for {floor(stored_ep.status.time / 60_000)} minutes for {user.title} in {library_name}"
                                         if not dryrun:
                                             try:
+                                                if stored_ep.status.played and not plex_episode.isPlayed:
+                                                    plex_episode.markWatched()
                                                 plex_episode.updateTimeline(
                                                     stored_ep.status.time
                                                 )

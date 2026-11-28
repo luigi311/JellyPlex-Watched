@@ -106,6 +106,7 @@ def get_mediaitem(
             and user_data.get("PlaybackPositionTicks", 0) < REWATCH_THRESHOLD_TICKS,
             time=floor(user_data.get("PlaybackPositionTicks", 0) / 10000),
             viewed_date=viewed_date,
+            played=bool(user_data.get("Played")),
         ),
     )
 
@@ -753,6 +754,8 @@ class JellyfinEmby:
                                     * 10_000,
                                     "LastPlayedDate": viewed_date,
                                 }
+                                if stored_movie.status.played:
+                                    user_data_payload["Played"] = True
                                 try:
                                     if jellyfin_video_id is None:
                                         raise ValueError("destination item has no ID")
@@ -976,6 +979,8 @@ class JellyfinEmby:
                                             * 10_000,
                                             "LastPlayedDate": viewed_date,
                                         }
+                                        if stored_ep.status.played:
+                                            user_data_payload["Played"] = True
                                         try:
                                             if jellyfin_episode_id is None:
                                                 raise ValueError(

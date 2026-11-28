@@ -53,6 +53,7 @@ def test_jellyfin_emby_played_item_with_resume_point_is_in_progress(server_type)
     )
 
     assert media.status.completed is False
+    assert media.status.played is True
     assert media.status.time == 25 * 60 * 1000
 
 
@@ -66,3 +67,30 @@ def test_jellyfin_emby_played_item_with_short_position_stays_completed(server_ty
     )
 
     assert media.status.completed is True
+
+
+def test_played_partial_beats_unplayed_partial_at_same_position():
+    from conftest import settings_override
+
+    from src.watched import (
+        MediaIdentifiers,
+        MediaItem,
+        Ord,
+        WatchedStatus,
+        compare_media_items,
+    )
+
+    when = datetime(2026, 11, 28, 3, 58, tzinfo=UTC)
+    played = MediaItem(
+        identifiers=MediaIdentifiers(title="Episode"),
+        status=WatchedStatus(completed=False, time=1_637_831, viewed_date=when, played=True),
+    )
+    unplayed = MediaItem(
+        identifiers=MediaIdentifiers(title="Episode"),
+        status=WatchedStatus(completed=False, time=1_637_831, viewed_date=when),
+    )
+    settings = settings_override()
+
+    assert compare_media_items(played, unplayed, settings, 0) == Ord.A_BETTER
+    assert compare_media_items(unplayed, played, settings, 0) == Ord.B_BETTER
+    assert compare_media_items(played, played, settings, 0) == Ord.TIE
