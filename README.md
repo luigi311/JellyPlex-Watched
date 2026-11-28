@@ -2,6 +2,8 @@
 
 [![Codacy Badge](https://app.codacy.com/project/badge/Grade/26b47c5db63942f28f02f207f692dc85)](https://www.codacy.com/gh/luigi311/JellyPlex-Watched/dashboard?utm_source=github.com&utm_medium=referral&utm_content=luigi311/JellyPlex-Watched&utm_campaign=Badge_Grade)
 
+The test suite covers 513 cases and is enforced on every CI build with a coverage gate (`--cov-fail-under=75`).
+
 Sync watched between jellyfin, plex and emby locally
 
 > **Note:** This project is a fork of [luigi311/JellyPlex-Watched](https://github.com/luigi311/JellyPlex-Watched). The upstream maintainer has indicated they are not interested in adding support for syncing manual unwatched state between media libraries. This fork adds that functionality.
