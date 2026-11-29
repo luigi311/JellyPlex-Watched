@@ -202,8 +202,8 @@ def test_corrupt_state_row_is_quarantined_and_logged(tmp_path) -> None:
     assert was_previously_watched(valid_item, env, "Plex") is True
 
 
-def test_merge_tie_keeps_first_item() -> None:
-    """On an explicit tie, keep the first item regardless of state_changed_at."""
+def test_merge_tie_break_uses_recency() -> None:
+    """On an explicit tie, the more recently changed state wins (P1-7)."""
     settings = settings_override()
     identifiers = MediaIdentifiers(
         title="Tie Item", locations=("tie.mkv",), imdb_id="tt8888888"
@@ -221,8 +221,15 @@ def test_merge_tie_keeps_first_item() -> None:
         ),
     )
 
-    assert merge_mediaitem_data(older, newer, settings, 0.0) is older
+    assert merge_mediaitem_data(older, newer, settings, 0.0) is newer
     assert merge_mediaitem_data(newer, older, settings, 0.0) is newer
+
+    # Without persisted transition timestamps, first-seen ordering is kept.
+    stateless = MediaItem(
+        identifiers=identifiers,
+        status=WatchedStatus(completed=True, time=0, viewed_date=VIEWED),
+    )
+    assert merge_mediaitem_data(stateless, stateless, settings, 0.0) is stateless
 
 
 def test_merge_tie_break_returns_compare_result() -> None:

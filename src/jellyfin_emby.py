@@ -1506,7 +1506,6 @@ class JellyfinEmby:
                                     series_identifiers=jellyfin_show_identifiers,
                                     target_item_id=target_item_id,
                                     item_name=episode_name,
-                                    log_unwatched=True,
                                     log_show=jellyfin_episode.get("SeriesName"),
                                     log_episode=jellyfin_episode.get("Name"),
                                 )
