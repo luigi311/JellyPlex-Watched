@@ -6,7 +6,7 @@ import os
 import sqlite3
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from enum import IntEnum
+from enum import IntEnum, StrEnum
 from typing import Any, Literal
 
 from loguru import logger
@@ -22,7 +22,15 @@ PARTIAL_MATCH_TOLERANCE_TICKS = 10_000
 
 # Current watched-state schema version. Bump only alongside a matching migration
 # in initialize_watched_state_db so existing databases evolve idempotently.
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
+
+
+class TransitionOrigin(StrEnum):
+    """Who caused a completed/resume transition to be observed."""
+
+    user = "user"
+    propagated = "propagated"
+    observation = "observation"
 
 
 class Ord(IntEnum):
@@ -65,6 +73,12 @@ class WatchedStatus(BaseModel):
     # stale manual-unwatched marker, no matter how many cycles have passed
     # since either event was first recorded.
     state_changed_at: datetime | None = None
+
+    # Explicit origin of the last transition. Only a genuine user action may
+    # override a manually-unwatched marker; observations and our own propagated
+    # writes never can. Defaults keep every existing constructor valid.
+    transition_origin: TransitionOrigin = TransitionOrigin.observation
+    user_action_at: datetime | None = None
 
 
 class MediaItem(BaseModel):
@@ -272,7 +286,9 @@ def initialize_watched_state_db(
                 manual_unwatched_at TEXT,
                 observed_at TEXT NOT NULL DEFAULT '',
                 state_changed_at TEXT,
-                source_server TEXT
+                source_server TEXT,
+                transition_origin TEXT NOT NULL DEFAULT 'observation',
+                user_action_at TEXT
             )
             """
         )
@@ -290,6 +306,13 @@ def initialize_watched_state_db(
             )
         if "source_server" not in columns:
             connection.execute("ALTER TABLE media_state ADD COLUMN source_server TEXT")
+        if "transition_origin" not in columns:
+            connection.execute(
+                "ALTER TABLE media_state ADD COLUMN "
+                "transition_origin TEXT NOT NULL DEFAULT 'observation'"
+            )
+        if "user_action_at" not in columns:
+            connection.execute("ALTER TABLE media_state ADD COLUMN user_action_at TEXT")
 
         connection.execute(
             """
@@ -344,6 +367,27 @@ def initialize_watched_state_db(
                         "UPDATE media_state SET source_server = ? WHERE state_key = ?",
                         (server, legacy_key),
                     )
+            # 2 -> 3: classify existing transitions. A preserved manual-unwatch
+            # timestamp is the only reliable legacy user action. Rows explained
+            # by our own pending_sync receipt are propagated; everything else
+            # is a bare observation and must not override a manual unwatch.
+            connection.execute(
+                """UPDATE media_state
+                   SET transition_origin = 'user',
+                       user_action_at = manual_unwatched_at
+                   WHERE manual_unwatched_at IS NOT NULL"""
+            )
+            connection.execute(
+                """UPDATE media_state
+                   SET transition_origin = 'propagated', user_action_at = NULL
+                   WHERE EXISTS (
+                       SELECT 1 FROM pending_sync p
+                       WHERE p.state_key = media_state.state_key
+                         AND p.destination_server = media_state.source_server
+                         AND p.expected_completed = media_state.completed
+                         AND p.expected_resume_ms = media_state.resume_ms
+                   )"""
+            )
             connection.execute(
                 "INSERT OR REPLACE INTO schema_version (version) VALUES (?)",
                 (SCHEMA_VERSION,),

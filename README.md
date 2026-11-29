@@ -186,6 +186,13 @@ instead of silently using defaults.
 Dry-run now defaults to `true` for all installations, including a legacy file
 without `DRYRUN`. Set `DRYRUN=false` or `dryrun: false` to apply watched updates.
 
+Watched state uses schema version 3. It records the origin of each transition
+(`user`, `propagated`, or `observation`) so only a genuine later user rewatch
+can override a manual unwatch. Existing databases are upgraded in place; no
+rows are deleted. The behavior is behind `version_precedence_v2`, which
+defaults to `false` and is documented further in
+`plans/user-action-version-precedence-design.md`.
+
 Plex library scans are intentionally unbounded by default: every item in a
 library is fetched with `section.search()` so cross-server state comparisons
 never silently skip a library. Two optional YAML settings change that for very
