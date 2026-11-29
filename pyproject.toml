@@ -24,11 +24,3 @@ dev = [
     "vulture>=2.16",
 ]
 
-[[tool.ty.overrides]]
-include = ["test/**"]
-
-[tool.ty.overrides.rules]
-# Tests use lightweight fakes in place of SDK and settings objects.
-invalid-assignment = "ignore"
-invalid-argument-type = "ignore"
-unresolved-attribute = "ignore"

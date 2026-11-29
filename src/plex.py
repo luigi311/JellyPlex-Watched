@@ -39,6 +39,11 @@ from src.watched import (
 )
 
 
+def _error_reason(error: BaseException) -> str:
+    """Return only the exception class name; adapter errors may contain credentials."""
+    return type(error).__name__
+
+
 # Bypass hostname validation for ssl. Taken from https://github.com/pkkid/python-plexapi/issues/143#issuecomment-775485186
 class HostNameIgnoringAdapter(RequestsHTTPAdapter):
     def init_poolmanager(
@@ -217,9 +222,9 @@ class Plex:
         except Exception as e:
             if user_name:
                 msg = f"Failed to login via plex account {user_name}"
-                logger.error(f"Plex: Failed to login, {msg}, Error: {e}")
+                logger.error(f"Plex: Failed to login, {msg}, Error: {_error_reason(e)}")
             else:
-                logger.error(f"Plex: Failed to login, Error: {e}")
+                logger.error(f"Plex: Failed to login, Error: {_error_reason(e)}")
             raise
 
     def info(self) -> str:
@@ -234,7 +239,7 @@ class Plex:
 
             return users
         except Exception as e:
-            logger.error(f"Plex: Failed to get users, Error: {e}")
+            logger.error(f"Plex: Failed to get users, Error: {_error_reason(e)}")
             raise
 
     def get_libraries(self) -> dict[str, str]:
@@ -260,7 +265,7 @@ class Plex:
 
             return output
         except Exception as e:
-            logger.error(f"Plex: Failed to get libraries, Error: {e}")
+            logger.error(f"Plex: Failed to get libraries, Error: {_error_reason(e)}")
             raise
 
     def get_user_libraries(
@@ -777,7 +782,7 @@ class Plex:
 
             return users_watched
         except Exception as e:  # noqa: BLE001
-            logger.error(f"Plex: Failed to get users watched, Error: {e}")
+            logger.error(f"Plex: Failed to get users watched, Error: {_error_reason(e)}")
             return {}
 
     def update_user_watched(
@@ -861,7 +866,7 @@ class Plex:
                 plex_movies = library_section.search()
             except Exception as error:  # noqa: BLE001
                 logger.error(
-                    f"Plex: Failed to find movies for {user.title} in {library_name}, Error: {error}"
+                    f"Plex: Failed to find movies for {user.title} in {library_name}, Error: {_error_reason(error)}"
                 )
                 for movie in library_data.movies:
                     add_outcome("uncertain", movie, reason="movie discovery failed")
@@ -908,14 +913,14 @@ class Plex:
                                     )
                                 except Exception as e:  # noqa: BLE001
                                     logger.error(
-                                        f"Plex: Failed to mark {plex_movie.title} as watched, Error: {e}"
+                                        f"Plex: Failed to mark {plex_movie.title} as watched, Error: {_error_reason(e)}"
                                     )
                                     add_outcome(
                                         "failed",
                                         stored_movie,
                                         completed=True,
                                         target_item_id=target_item_id,
-                                        reason=str(e),
+                                        reason=_error_reason(e),
                                     )
                                     continue
 
@@ -970,14 +975,14 @@ class Plex:
                                     )
                                 except Exception as e:  # noqa: BLE001
                                     logger.error(
-                                        f"Plex: Failed to mark {plex_movie.title} as unwatched, Error: {e}"
+                                        f"Plex: Failed to mark {plex_movie.title} as unwatched, Error: {_error_reason(e)}"
                                     )
                                     add_outcome(
                                         "failed",
                                         stored_movie,
                                         completed=False,
                                         target_item_id=target_item_id,
-                                        reason=str(e),
+                                        reason=_error_reason(e),
                                     )
                                     continue
 
@@ -1022,14 +1027,14 @@ class Plex:
                                     )
                                 except Exception as e:  # noqa: BLE001
                                     logger.error(
-                                        f"Plex: Failed to update {plex_movie.title} timeline, Error: {e}"
+                                        f"Plex: Failed to update {plex_movie.title} timeline, Error: {_error_reason(e)}"
                                     )
                                     add_outcome(
                                         "failed",
                                         stored_movie,
                                         completed=False,
                                         target_item_id=target_item_id,
-                                        reason=str(e),
+                                        reason=_error_reason(e),
                                     )
                                     continue
 
@@ -1065,7 +1070,7 @@ class Plex:
                 plex_shows = library_section.search()
             except Exception as error:  # noqa: BLE001
                 logger.error(
-                    f"Plex: Failed to find shows for {user.title} in {library_name}, Error: {error}"
+                    f"Plex: Failed to find shows for {user.title} in {library_name}, Error: {_error_reason(error)}"
                 )
                 for series in library_data.series:
                     for episode in series.episodes:
@@ -1097,7 +1102,7 @@ class Plex:
                             plex_episodes = plex_show.episodes()
                         except Exception as error:  # noqa: BLE001
                             logger.error(
-                                f"Plex: Failed to find episodes for {user.title} in {library_name} {plex_show.title}, Error: {error}"
+                                f"Plex: Failed to find episodes for {user.title} in {library_name} {plex_show.title}, Error: {_error_reason(error)}"
                             )
                             for episode_index, stored_ep in enumerate(
                                 stored_series.episodes
@@ -1156,7 +1161,7 @@ class Plex:
                                                 )
                                             except Exception as e:  # noqa: BLE001
                                                 logger.error(
-                                                    f"Plex: Failed to mark {plex_show.title} {plex_episode.title} as watched, Error: {e}"
+                                                    f"Plex: Failed to mark {plex_show.title} {plex_episode.title} as watched, Error: {_error_reason(e)}"
                                                 )
                                                 add_outcome(
                                                     "failed",
@@ -1164,7 +1169,7 @@ class Plex:
                                                     completed=True,
                                                     series_identifiers=stored_series.identifiers,
                                                     target_item_id=target_item_id,
-                                                    reason=str(e),
+                                                    reason=_error_reason(e),
                                                 )
                                                 continue
 
@@ -1223,7 +1228,7 @@ class Plex:
                                                 )
                                             except Exception as e:  # noqa: BLE001
                                                 logger.error(
-                                                    f"Plex: Failed to mark {plex_show.title} {plex_episode.title} as unwatched, Error: {e}"
+                                                    f"Plex: Failed to mark {plex_show.title} {plex_episode.title} as unwatched, Error: {_error_reason(e)}"
                                                 )
                                                 add_outcome(
                                                     "failed",
@@ -1231,7 +1236,7 @@ class Plex:
                                                     completed=False,
                                                     series_identifiers=stored_series.identifiers,
                                                     target_item_id=target_item_id,
-                                                    reason=str(e),
+                                                    reason=_error_reason(e),
                                                 )
                                                 continue
 
@@ -1282,7 +1287,7 @@ class Plex:
                                                 )
                                             except Exception as e:  # noqa: BLE001
                                                 logger.error(
-                                                    f"Plex: Failed to update {plex_show.title} {plex_episode.title} timeline, Error: {e}"
+                                                    f"Plex: Failed to update {plex_show.title} {plex_episode.title} timeline, Error: {_error_reason(e)}"
                                                 )
                                                 add_outcome(
                                                     "failed",
@@ -1290,7 +1295,7 @@ class Plex:
                                                     completed=False,
                                                     series_identifiers=stored_series.identifiers,
                                                     target_item_id=target_item_id,
-                                                    reason=str(e),
+                                                    reason=_error_reason(e),
                                                 )
                                                 continue
 

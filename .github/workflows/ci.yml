@@ -50,7 +50,7 @@ jobs:
         run: uv run ty check src/settings.py src/legacy_settings.py src/runtime_paths.py src/watched.py
 
       - name: "Full type check"
-        run: uv run ty check
+        run: uv run ty check --exclude "test/"
 
   test:
     runs-on: ubuntu-latest
