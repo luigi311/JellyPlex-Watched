@@ -917,12 +917,28 @@ def _apply_manual_unwatched_item_state_db(
     item.status.state_changed_at = (
         datetime.fromisoformat(state_changed_at) if state_changed_at else None
     )
+    if pending_matches:
+        item.status.transition_origin = TransitionOrigin.propagated
+        item.status.user_action_at = None
+    elif item.status.manually_unwatched:
+        item.status.transition_origin = TransitionOrigin.user
+        item.status.user_action_at = item.status.manual_unwatched_at
+    elif state_changed_at == now.isoformat():
+        # A genuine completed/resume transition observed on this server with
+        # no pending receipt explaining it is a user action; a first
+        # observation (state_changed_at is None) is not.
+        item.status.transition_origin = TransitionOrigin.user
+        item.status.user_action_at = now
+    else:
+        item.status.transition_origin = TransitionOrigin.observation
+        item.status.user_action_at = None
     connection.execute(
         """
         INSERT INTO media_state
         (state_key, completed, resume_ms, viewed_date, manual_unwatched_at,
-         observed_at, state_changed_at, source_server)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         observed_at, state_changed_at, source_server,
+         transition_origin, user_action_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(state_key) DO UPDATE SET
             completed = excluded.completed,
             resume_ms = excluded.resume_ms,
@@ -930,7 +946,9 @@ def _apply_manual_unwatched_item_state_db(
             manual_unwatched_at = excluded.manual_unwatched_at,
             observed_at = excluded.observed_at,
             state_changed_at = excluded.state_changed_at,
-            source_server = excluded.source_server
+            source_server = excluded.source_server,
+            transition_origin = excluded.transition_origin,
+            user_action_at = excluded.user_action_at
         """,
         (
             state_key,
@@ -941,6 +959,10 @@ def _apply_manual_unwatched_item_state_db(
             now.isoformat(),
             state_changed_at,
             source_server,
+            item.status.transition_origin.value,
+            item.status.user_action_at.isoformat()
+            if item.status.user_action_at is not None
+            else None,
         ),
     )
     if state_index is not None:
@@ -1144,12 +1166,28 @@ def compare_media_items(
         unwatched_manual_unwatched_at = to_aware_utc(
             unwatched_media.status.manual_unwatched_at
         )
-        rewatch_overrides = bool(
-            other_media.status.completed
-            and other_state_changed_at is not None
-            and unwatched_manual_unwatched_at is not None
-            and other_state_changed_at > unwatched_manual_unwatched_at
-        )
+        if settings.version_precedence_v2:
+            # Only an explicit, later user action may override a manual
+            # unwatch. Observations and our own propagated writes are not
+            # user actions, however recent their state_changed_at is.
+            other_user_at = to_aware_utc(other_media.status.user_action_at)
+            unwatched_user_at = to_aware_utc(
+                unwatched_media.status.user_action_at
+            )
+            rewatch_overrides = bool(
+                other_media.status.completed
+                and other_media.status.transition_origin == TransitionOrigin.user
+                and other_user_at is not None
+                and unwatched_user_at is not None
+                and other_user_at > unwatched_user_at
+            )
+        else:
+            rewatch_overrides = bool(
+                other_media.status.completed
+                and other_state_changed_at is not None
+                and unwatched_manual_unwatched_at is not None
+                and other_state_changed_at > unwatched_manual_unwatched_at
+            )
         logger.trace(
             "Manual-unwatched priority check: "
             f"other.completed={other_media.status.completed}, "
