@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import json
 import os
+import re
 import sqlite3
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -1278,6 +1279,90 @@ def compare_media_items(
         "Unable to determine a clear winner based on watched status. Considering it a tie."
     )
     return Ord.TIE
+
+
+_VERSION_TAG = re.compile(r"\b(2160p|4k|uhd|1080p|720p)\b", re.IGNORECASE)
+
+
+def _version_quality(item: MediaItem) -> int:
+    """Nominal resolution from location names, capped for ranking purposes."""
+    for location in item.identifiers.locations:
+        match = _VERSION_TAG.search(location)
+        if not match:
+            continue
+        tag = match.group(1).casefold()
+        if tag in {"2160p", "4k", "uhd"}:
+            return 2160
+        if tag == "1080p":
+            return 1080
+        if tag == "720p":
+            return 720
+    return 0
+
+
+def _version_identity(item: MediaItem) -> tuple[str, ...]:
+    ids = item.identifiers
+    for value in (ids.imdb_id, ids.tvdb_id, ids.tmdb_id):
+        if value:
+            return (value.casefold(),)
+    return (
+        "title",
+        normalize_name(ids.title or ""),
+        normalize_name(ids.scope or ""),
+    )
+
+
+def collapse_versions(items: list[MediaItem]) -> list[MediaItem]:
+    """Reduce alternate versions of one title to a single deterministic item.
+
+    A genuine user action wins; otherwise prefer the highest nominal quality
+    at or below 1080p, then the exact location tuple for stability. A 2160p
+    file is kept only when no lower-resolution version exists.
+    """
+    groups: dict[tuple[str, ...], list[MediaItem]] = {}
+    order: list[tuple[str, ...]] = []
+    for item in items:
+        key = _version_identity(item)
+        if key not in groups:
+            groups[key] = []
+            order.append(key)
+        groups[key].append(item)
+
+    result: list[MediaItem] = []
+    for key in order:
+        group = groups[key]
+        if len(group) == 1:
+            result.append(group[0])
+            continue
+        user_actions = [
+            item
+            for item in group
+            if item.status.transition_origin == TransitionOrigin.user
+            and item.status.user_action_at is not None
+        ]
+        if user_actions:
+            chosen = max(
+                user_actions,
+                key=lambda item: (
+                    item.status.user_action_at,
+                    _version_quality(item),
+                    item.identifiers.locations,
+                ),
+            )
+        else:
+            capped = [
+                item for item in group if _version_quality(item) <= 1080
+            ]
+            pool = capped or group
+            chosen = max(
+                pool,
+                key=lambda item: (
+                    _version_quality(item),
+                    item.identifiers.locations,
+                ),
+            )
+        result.append(chosen)
+    return result
 
 
 def merge_mediaitem_data(

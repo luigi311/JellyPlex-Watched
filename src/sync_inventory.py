@@ -18,6 +18,7 @@ from src.watched import (
     LibraryData,
     UserData,
     apply_manual_unwatched_state,
+    collapse_versions,
     load_state_index,
 )
 
@@ -429,4 +430,10 @@ def fetch_watched_inventory(
         servers_watched[server] = apply_manual_unwatched_state(
             watched, STATE_ENV, _state_source_name(server)
         )
+        if settings is not None and settings.version_precedence_v2:
+            for user_data in servers_watched[server].values():
+                for library in user_data.libraries.values():
+                    library.movies = collapse_versions(library.movies)
+                    for series in library.series:
+                        series.episodes = collapse_versions(series.episodes)
     return servers_watched
