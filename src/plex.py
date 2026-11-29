@@ -230,6 +230,10 @@ class Plex:
                 "the 'username'/'password'/'servername' triple."
             )
 
+        # plexapi exposes the effective base URL only through the private
+        # ``_baseurl`` attribute. settings.baseurl may be None on account
+        # discovery logins (resource.connect() resolves it), so cache what
+        # plexapi resolved here rather than trusting the configured field.
         self.base_url: str = self.plex._baseurl
 
         if server_settings.account_token:
