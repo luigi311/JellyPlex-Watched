@@ -389,6 +389,60 @@ def initialize_watched_state_db(
                          AND p.expected_resume_ms = media_state.resume_ms
                    )"""
             )
+            # A completed/resume change recorded after an explicit unwatch is
+            # evidence of a genuine rewatch even in legacy rows. Preserve it as
+            # a user action so it can still override the older unwatch.
+            latest_unwatch: dict[tuple[str, ...], str] = {}
+            legacy_rows = connection.execute(
+                """SELECT state_key, manual_unwatched_at FROM media_state
+                   WHERE manual_unwatched_at IS NOT NULL"""
+            ).fetchall()
+            for state_key, manual_at in legacy_rows:
+                try:
+                    payload = json.loads(state_key)
+                except (TypeError, ValueError):
+                    continue
+                identity = (
+                    next(
+                        (
+                            str(payload[field])
+                            for field in ("imdb_id", "tmdb_id", "tvdb_id")
+                            if payload.get(field)
+                        ),
+                        str(payload.get("title", "")).casefold(),
+                    ),
+                )
+                if identity not in latest_unwatch or manual_at > latest_unwatch[identity]:
+                    latest_unwatch[identity] = manual_at
+            changed_rows = connection.execute(
+                """SELECT state_key, state_changed_at, source_server
+                   FROM media_state
+                   WHERE state_changed_at IS NOT NULL
+                     AND (transition_origin IS NULL OR transition_origin = 'observation')"""
+            ).fetchall()
+            for state_key, changed_at, source_server in changed_rows:
+                try:
+                    payload = json.loads(state_key)
+                except (TypeError, ValueError):
+                    continue
+                identity = (
+                    next(
+                        (
+                            str(payload[field])
+                            for field in ("imdb_id", "tmdb_id", "tvdb_id")
+                            if payload.get(field)
+                        ),
+                        str(payload.get("title", "")).casefold(),
+                    ),
+                )
+                manual_at = latest_unwatch.get(identity)
+                if manual_at and changed_at > manual_at:
+                    connection.execute(
+                        """UPDATE media_state
+                           SET transition_origin = 'user', user_action_at = ?
+                           WHERE state_key = ? AND source_server IS ?""",
+                        (changed_at, state_key, source_server),
+                    )
             connection.execute(
                 "INSERT OR REPLACE INTO schema_version (version) VALUES (?)",
                 (SCHEMA_VERSION,),
