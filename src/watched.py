@@ -579,7 +579,7 @@ def load_state_index(
             current_rows = connection.execute(
                 """
                 SELECT state_key, completed, resume_ms, state_changed_at,
-                       manual_unwatched_at
+                       manual_unwatched_at, transition_origin, user_action_at
                 FROM media_state
                 WHERE source_server IS NULL
                 """
@@ -588,7 +588,7 @@ def load_state_index(
             other_rows = connection.execute(
                 """
                 SELECT state_key, completed, resume_ms, state_changed_at,
-                       manual_unwatched_at
+                       manual_unwatched_at, transition_origin, user_action_at
                 FROM media_state
                 WHERE source_server IS NOT NULL
                 """
@@ -597,7 +597,7 @@ def load_state_index(
             current_rows = connection.execute(
                 """
                 SELECT state_key, completed, resume_ms, state_changed_at,
-                       manual_unwatched_at
+                       manual_unwatched_at, transition_origin, user_action_at
                 FROM media_state
                 WHERE source_server = ?
                 """,
@@ -606,7 +606,7 @@ def load_state_index(
             source_less_rows = connection.execute(
                 """
                 SELECT state_key, completed, resume_ms, state_changed_at,
-                       manual_unwatched_at
+                       manual_unwatched_at, transition_origin, user_action_at
                 FROM media_state
                 WHERE source_server IS NULL
                 """
@@ -614,7 +614,7 @@ def load_state_index(
             other_rows = connection.execute(
                 """
                 SELECT state_key, completed, resume_ms, state_changed_at,
-                       manual_unwatched_at
+                       manual_unwatched_at, transition_origin, user_action_at
                 FROM media_state
                 WHERE source_server IS NOT NULL AND source_server != ?
                 """,
@@ -776,7 +776,7 @@ def _find_state_row(
         rows = connection.execute(
             """
             SELECT state_key, completed, resume_ms, state_changed_at,
-                   manual_unwatched_at
+                   manual_unwatched_at, transition_origin, user_action_at
             FROM media_state
             WHERE source_server IS NULL
             """
@@ -785,7 +785,7 @@ def _find_state_row(
         rows = connection.execute(
             """
             SELECT state_key, completed, resume_ms, state_changed_at,
-                   manual_unwatched_at
+                   manual_unwatched_at, transition_origin, user_action_at
             FROM media_state
             WHERE source_server = ?
             """,
@@ -930,6 +930,14 @@ def _apply_manual_unwatched_item_state_db(
         # observation (state_changed_at is None) is not.
         item.status.transition_origin = TransitionOrigin.user
         item.status.user_action_at = now
+    elif previous and len(previous) > 5 and previous[5]:
+        # A genuine user action from an earlier cycle stays a user action on
+        # every later observation; otherwise its override would expire as soon
+        # as the state stops changing.
+        item.status.transition_origin = TransitionOrigin(previous[5])
+        item.status.user_action_at = (
+            datetime.fromisoformat(previous[6]) if previous[6] else None
+        )
     else:
         item.status.transition_origin = TransitionOrigin.observation
         item.status.user_action_at = None

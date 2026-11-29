@@ -2,7 +2,7 @@
 
 [![Codacy Badge](https://app.codacy.com/project/badge/Grade/26b47c5db63942f28f02f207f692dc85)](https://www.codacy.com/gh/luigi311/JellyPlex-Watched/dashboard?utm_source=github.com&utm_medium=referral&utm_content=luigi311/JellyPlex-Watched&utm_campaign=Badge_Grade)
 
-The test suite covers 535 cases and is enforced on every CI build with a coverage gate (`--cov-fail-under=75`).
+The test suite covers 536 cases and is enforced on every CI build with a coverage gate (`--cov-fail-under=75`).
 
 Sync watched between jellyfin, plex and emby locally
 
@@ -190,6 +190,9 @@ Watched state uses schema version 3. It records the origin of each transition
 (`user`, `propagated`, or `observation`) so only a genuine later user rewatch
 can override a manual unwatch. Existing databases are upgraded in place; no
 rows are deleted. The behavior is behind `version_precedence_v2`, which
+A genuine user action is persisted with its origin and remains a user action
+on later cycles; observations and propagated writes never become user actions.
+
 When enabled, alternate versions of one title are collapsed before cross-server
 comparison: the latest genuine user action wins, otherwise the highest nominal
 quality at or below 1080p (larger file breaks ties). A 2160p version is kept
