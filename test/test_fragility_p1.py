@@ -136,7 +136,7 @@ def test_source_server_column_written_and_versioned(tmp_path) -> None:
             row_[1] for row_ in connection.execute("PRAGMA table_info(media_state)")
         }
 
-    assert version is not None and version[0] == 1
+    assert version is not None and version[0] == 2
     assert "source_server" in columns
     assert row is not None and row[0] == "Plex"
 
