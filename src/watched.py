@@ -1192,15 +1192,10 @@ def merge_mediaitem_data(
     """
 
     ord_ = compare_media_items(media1, media2, settings, average_time)
-    if ord_ == Ord.TIE:
-        # Recency tie-break: on an explicit tie, the more recently changed
-        # state wins. Only consult persisted state_changed_at so first-seen
-        # ordering is preserved whenever either side lacks a transition
-        # timestamp (e.g. legacy or freshly observed state).
-        m1_changed = media1.status.state_changed_at
-        m2_changed = media2.status.state_changed_at
-        if m1_changed is not None and m2_changed is not None and m2_changed > m1_changed:
-            return media2
+    # On a tie, keep the first item. A recency tie-break here is unsafe:
+    # a manually-unwatched duplicate can have a newer state_changed_at even
+    # though the watched duplicate is the canonical item, and swapping to the
+    # duplicate produces a second mark.log write for the same title.
     return media1 if ord_ in (Ord.A_BETTER, Ord.TIE) else media2
 
 
