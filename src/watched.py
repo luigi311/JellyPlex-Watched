@@ -22,7 +22,7 @@ PARTIAL_MATCH_TOLERANCE_TICKS = 10_000
 
 # Current watched-state schema version. Bump only alongside a matching migration
 # in initialize_watched_state_db so existing databases evolve idempotently.
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 
 class Ord(IntEnum):
@@ -323,8 +323,27 @@ def initialize_watched_state_db(
         ).fetchone()
         current_version = current[0] if current is not None else 0
         if current_version < SCHEMA_VERSION:
-            # Migration 0 -> 1: the source_server column is added above. Future
-            # per-version migrations branch from here, each guarded by version.
+            # Migration 0 -> 1 added the source_server column above. 1 -> 2
+            # backfills it from legacy state_key JSON: those rows were written
+            # before the column existed and otherwise vanish from the
+            # per-server state index, losing preserved manual-unwatched
+            # timestamps and turning rewatch overrides into a timestamp race.
+            legacy_rows = connection.execute(
+                "SELECT state_key FROM media_state WHERE source_server IS NULL"
+            ).fetchall()
+            for (legacy_key,) in legacy_rows:
+                try:
+                    payload = json.loads(legacy_key)
+                except (TypeError, ValueError):
+                    continue
+                if not isinstance(payload, dict):
+                    continue
+                server = payload.get("source_server")
+                if server:
+                    connection.execute(
+                        "UPDATE media_state SET source_server = ? WHERE state_key = ?",
+                        (server, legacy_key),
+                    )
             connection.execute(
                 "INSERT OR REPLACE INTO schema_version (version) VALUES (?)",
                 (SCHEMA_VERSION,),
