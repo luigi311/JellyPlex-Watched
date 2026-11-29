@@ -110,7 +110,7 @@ def get_env_value(env, key: str, default: Any = None):
 
 def normalize_name(value: str) -> str:
     """Normalize case-insensitive user, library, and type names."""
-    return value.casefold()
+    return value.strip().casefold()
 
 
 def future_thread_executor(
