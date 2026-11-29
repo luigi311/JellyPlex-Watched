@@ -714,6 +714,7 @@ class AppSettings(BaseModel, extra="forbid", hide_input_in_errors=True):
     dryrun: bool = True
     debug_level: Literal["INFO", "DEBUG", "TRACE"] = "INFO"
     run_only_once: bool = False
+    version_precedence_v2: bool = False
     sleep_duration: Annotated[float, Field(ge=0, allow_inf_nan=False)] = 3600
     log_file: Path = Path("log.log")
     mark_file: Path = Path("mark.log")

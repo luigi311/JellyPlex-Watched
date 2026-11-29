@@ -3,10 +3,11 @@ from __future__ import annotations
 import copy
 import json
 import os
+import re
 import sqlite3
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from enum import IntEnum
+from enum import IntEnum, StrEnum
 from typing import Any, Literal
 
 from loguru import logger
@@ -22,7 +23,15 @@ PARTIAL_MATCH_TOLERANCE_TICKS = 10_000
 
 # Current watched-state schema version. Bump only alongside a matching migration
 # in initialize_watched_state_db so existing databases evolve idempotently.
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
+
+
+class TransitionOrigin(StrEnum):
+    """Who caused a completed/resume transition to be observed."""
+
+    user = "user"
+    propagated = "propagated"
+    observation = "observation"
 
 
 class Ord(IntEnum):
@@ -65,6 +74,12 @@ class WatchedStatus(BaseModel):
     # stale manual-unwatched marker, no matter how many cycles have passed
     # since either event was first recorded.
     state_changed_at: datetime | None = None
+
+    # Explicit origin of the last transition. Only a genuine user action may
+    # override a manually-unwatched marker; observations and our own propagated
+    # writes never can. Defaults keep every existing constructor valid.
+    transition_origin: TransitionOrigin = TransitionOrigin.observation
+    user_action_at: datetime | None = None
 
 
 class MediaItem(BaseModel):
@@ -272,7 +287,9 @@ def initialize_watched_state_db(
                 manual_unwatched_at TEXT,
                 observed_at TEXT NOT NULL DEFAULT '',
                 state_changed_at TEXT,
-                source_server TEXT
+                source_server TEXT,
+                transition_origin TEXT NOT NULL DEFAULT 'observation',
+                user_action_at TEXT
             )
             """
         )
@@ -290,6 +307,13 @@ def initialize_watched_state_db(
             )
         if "source_server" not in columns:
             connection.execute("ALTER TABLE media_state ADD COLUMN source_server TEXT")
+        if "transition_origin" not in columns:
+            connection.execute(
+                "ALTER TABLE media_state ADD COLUMN "
+                "transition_origin TEXT NOT NULL DEFAULT 'observation'"
+            )
+        if "user_action_at" not in columns:
+            connection.execute("ALTER TABLE media_state ADD COLUMN user_action_at TEXT")
 
         connection.execute(
             """
@@ -343,6 +367,81 @@ def initialize_watched_state_db(
                     connection.execute(
                         "UPDATE media_state SET source_server = ? WHERE state_key = ?",
                         (server, legacy_key),
+                    )
+            # 2 -> 3: classify existing transitions. A preserved manual-unwatch
+            # timestamp is the only reliable legacy user action. Rows explained
+            # by our own pending_sync receipt are propagated; everything else
+            # is a bare observation and must not override a manual unwatch.
+            connection.execute(
+                """UPDATE media_state
+                   SET transition_origin = 'user',
+                       user_action_at = manual_unwatched_at
+                   WHERE manual_unwatched_at IS NOT NULL"""
+            )
+            connection.execute(
+                """UPDATE media_state
+                   SET transition_origin = 'propagated', user_action_at = NULL
+                   WHERE EXISTS (
+                       SELECT 1 FROM pending_sync p
+                       WHERE p.state_key = media_state.state_key
+                         AND p.destination_server = media_state.source_server
+                         AND p.expected_completed = media_state.completed
+                         AND p.expected_resume_ms = media_state.resume_ms
+                   )"""
+            )
+            # A completed/resume change recorded after an explicit unwatch is
+            # evidence of a genuine rewatch even in legacy rows. Preserve it as
+            # a user action so it can still override the older unwatch.
+            latest_unwatch: dict[tuple[str, ...], str] = {}
+            legacy_rows = connection.execute(
+                """SELECT state_key, manual_unwatched_at FROM media_state
+                   WHERE manual_unwatched_at IS NOT NULL"""
+            ).fetchall()
+            for state_key, manual_at in legacy_rows:
+                try:
+                    payload = json.loads(state_key)
+                except (TypeError, ValueError):
+                    continue
+                identity = (
+                    next(
+                        (
+                            str(payload[field])
+                            for field in ("imdb_id", "tmdb_id", "tvdb_id")
+                            if payload.get(field)
+                        ),
+                        str(payload.get("title", "")).casefold(),
+                    ),
+                )
+                if identity not in latest_unwatch or manual_at > latest_unwatch[identity]:
+                    latest_unwatch[identity] = manual_at
+            changed_rows = connection.execute(
+                """SELECT state_key, state_changed_at, source_server
+                   FROM media_state
+                   WHERE state_changed_at IS NOT NULL
+                     AND (transition_origin IS NULL OR transition_origin = 'observation')"""
+            ).fetchall()
+            for state_key, changed_at, source_server in changed_rows:
+                try:
+                    payload = json.loads(state_key)
+                except (TypeError, ValueError):
+                    continue
+                identity = (
+                    next(
+                        (
+                            str(payload[field])
+                            for field in ("imdb_id", "tmdb_id", "tvdb_id")
+                            if payload.get(field)
+                        ),
+                        str(payload.get("title", "")).casefold(),
+                    ),
+                )
+                manual_at = latest_unwatch.get(identity)
+                if manual_at and changed_at > manual_at:
+                    connection.execute(
+                        """UPDATE media_state
+                           SET transition_origin = 'user', user_action_at = ?
+                           WHERE state_key = ? AND source_server IS ?""",
+                        (changed_at, state_key, source_server),
                     )
             connection.execute(
                 "INSERT OR REPLACE INTO schema_version (version) VALUES (?)",
@@ -534,7 +633,7 @@ def load_state_index(
             current_rows = connection.execute(
                 """
                 SELECT state_key, completed, resume_ms, state_changed_at,
-                       manual_unwatched_at
+                       manual_unwatched_at, transition_origin, user_action_at
                 FROM media_state
                 WHERE source_server IS NULL
                 """
@@ -543,7 +642,7 @@ def load_state_index(
             other_rows = connection.execute(
                 """
                 SELECT state_key, completed, resume_ms, state_changed_at,
-                       manual_unwatched_at
+                       manual_unwatched_at, transition_origin, user_action_at
                 FROM media_state
                 WHERE source_server IS NOT NULL
                 """
@@ -552,7 +651,7 @@ def load_state_index(
             current_rows = connection.execute(
                 """
                 SELECT state_key, completed, resume_ms, state_changed_at,
-                       manual_unwatched_at
+                       manual_unwatched_at, transition_origin, user_action_at
                 FROM media_state
                 WHERE source_server = ?
                 """,
@@ -561,7 +660,7 @@ def load_state_index(
             source_less_rows = connection.execute(
                 """
                 SELECT state_key, completed, resume_ms, state_changed_at,
-                       manual_unwatched_at
+                       manual_unwatched_at, transition_origin, user_action_at
                 FROM media_state
                 WHERE source_server IS NULL
                 """
@@ -569,7 +668,7 @@ def load_state_index(
             other_rows = connection.execute(
                 """
                 SELECT state_key, completed, resume_ms, state_changed_at,
-                       manual_unwatched_at
+                       manual_unwatched_at, transition_origin, user_action_at
                 FROM media_state
                 WHERE source_server IS NOT NULL AND source_server != ?
                 """,
@@ -731,7 +830,7 @@ def _find_state_row(
         rows = connection.execute(
             """
             SELECT state_key, completed, resume_ms, state_changed_at,
-                   manual_unwatched_at
+                   manual_unwatched_at, transition_origin, user_action_at
             FROM media_state
             WHERE source_server IS NULL
             """
@@ -740,7 +839,7 @@ def _find_state_row(
         rows = connection.execute(
             """
             SELECT state_key, completed, resume_ms, state_changed_at,
-                   manual_unwatched_at
+                   manual_unwatched_at, transition_origin, user_action_at
             FROM media_state
             WHERE source_server = ?
             """,
@@ -873,12 +972,49 @@ def _apply_manual_unwatched_item_state_db(
     item.status.state_changed_at = (
         datetime.fromisoformat(state_changed_at) if state_changed_at else None
     )
+    if pending_matches:
+        item.status.transition_origin = TransitionOrigin.propagated
+        item.status.user_action_at = None
+    elif item.status.manually_unwatched:
+        item.status.transition_origin = TransitionOrigin.user
+        item.status.user_action_at = item.status.manual_unwatched_at
+    elif state_changed_at == now.isoformat():
+        # A genuine completed/resume transition observed on this server with
+        # no pending receipt explaining it is a user action; a first
+        # observation (state_changed_at is None) is not.
+        item.status.transition_origin = TransitionOrigin.user
+        item.status.user_action_at = now
+    elif previous and len(previous) > 5 and previous[5]:
+        # A genuine user action from an earlier cycle stays a user action on
+        # every later observation, but only while the same file version is
+        # present. A user origin attached to a deleted version must not be
+        # carried onto its replacement.
+        previous_locations: set[str] = set()
+        try:
+            previous_identity = json.loads(previous[0])
+            previous_locations = set(previous_identity.get("locations", []))
+        except (TypeError, ValueError):
+            previous_locations = set()
+        if previous_locations and not previous_locations.intersection(
+            item.identifiers.locations
+        ):
+            item.status.transition_origin = TransitionOrigin.observation
+            item.status.user_action_at = None
+        else:
+            item.status.transition_origin = TransitionOrigin(previous[5])
+            item.status.user_action_at = (
+                datetime.fromisoformat(previous[6]) if previous[6] else None
+            )
+    else:
+        item.status.transition_origin = TransitionOrigin.observation
+        item.status.user_action_at = None
     connection.execute(
         """
         INSERT INTO media_state
         (state_key, completed, resume_ms, viewed_date, manual_unwatched_at,
-         observed_at, state_changed_at, source_server)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         observed_at, state_changed_at, source_server,
+         transition_origin, user_action_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(state_key) DO UPDATE SET
             completed = excluded.completed,
             resume_ms = excluded.resume_ms,
@@ -886,7 +1022,9 @@ def _apply_manual_unwatched_item_state_db(
             manual_unwatched_at = excluded.manual_unwatched_at,
             observed_at = excluded.observed_at,
             state_changed_at = excluded.state_changed_at,
-            source_server = excluded.source_server
+            source_server = excluded.source_server,
+            transition_origin = excluded.transition_origin,
+            user_action_at = excluded.user_action_at
         """,
         (
             state_key,
@@ -897,6 +1035,10 @@ def _apply_manual_unwatched_item_state_db(
             now.isoformat(),
             state_changed_at,
             source_server,
+            item.status.transition_origin.value,
+            item.status.user_action_at.isoformat()
+            if item.status.user_action_at is not None
+            else None,
         ),
     )
     if state_index is not None:
@@ -1100,12 +1242,28 @@ def compare_media_items(
         unwatched_manual_unwatched_at = to_aware_utc(
             unwatched_media.status.manual_unwatched_at
         )
-        rewatch_overrides = bool(
-            other_media.status.completed
-            and other_state_changed_at is not None
-            and unwatched_manual_unwatched_at is not None
-            and other_state_changed_at > unwatched_manual_unwatched_at
-        )
+        if settings.version_precedence_v2:
+            # Only an explicit, later user action may override a manual
+            # unwatch. Observations and our own propagated writes are not
+            # user actions, however recent their state_changed_at is.
+            other_user_at = to_aware_utc(other_media.status.user_action_at)
+            unwatched_user_at = to_aware_utc(
+                unwatched_media.status.user_action_at
+            )
+            rewatch_overrides = bool(
+                other_media.status.completed
+                and other_media.status.transition_origin == TransitionOrigin.user
+                and other_user_at is not None
+                and unwatched_user_at is not None
+                and other_user_at > unwatched_user_at
+            )
+        else:
+            rewatch_overrides = bool(
+                other_media.status.completed
+                and other_state_changed_at is not None
+                and unwatched_manual_unwatched_at is not None
+                and other_state_changed_at > unwatched_manual_unwatched_at
+            )
         logger.trace(
             "Manual-unwatched priority check: "
             f"other.completed={other_media.status.completed}, "
@@ -1196,6 +1354,90 @@ def compare_media_items(
         "Unable to determine a clear winner based on watched status. Considering it a tie."
     )
     return Ord.TIE
+
+
+_VERSION_TAG = re.compile(r"\b(2160p|4k|uhd|1080p|720p)\b", re.IGNORECASE)
+
+
+def _version_quality(item: MediaItem) -> int:
+    """Nominal resolution from location names, capped for ranking purposes."""
+    for location in item.identifiers.locations:
+        match = _VERSION_TAG.search(location)
+        if not match:
+            continue
+        tag = match.group(1).casefold()
+        if tag in {"2160p", "4k", "uhd"}:
+            return 2160
+        if tag == "1080p":
+            return 1080
+        if tag == "720p":
+            return 720
+    return 0
+
+
+def _version_identity(item: MediaItem) -> tuple[str, ...]:
+    ids = item.identifiers
+    for value in (ids.imdb_id, ids.tvdb_id, ids.tmdb_id):
+        if value:
+            return (value.casefold(),)
+    return (
+        "title",
+        normalize_name(ids.title or ""),
+        normalize_name(ids.scope or ""),
+    )
+
+
+def collapse_versions(items: list[MediaItem]) -> list[MediaItem]:
+    """Reduce alternate versions of one title to a single deterministic item.
+
+    A genuine user action wins; otherwise prefer the highest nominal quality
+    at or below 1080p, then the exact location tuple for stability. A 2160p
+    file is kept only when no lower-resolution version exists.
+    """
+    groups: dict[tuple[str, ...], list[MediaItem]] = {}
+    order: list[tuple[str, ...]] = []
+    for item in items:
+        key = _version_identity(item)
+        if key not in groups:
+            groups[key] = []
+            order.append(key)
+        groups[key].append(item)
+
+    result: list[MediaItem] = []
+    for key in order:
+        group = groups[key]
+        if len(group) == 1:
+            result.append(group[0])
+            continue
+        user_actions = [
+            item
+            for item in group
+            if item.status.transition_origin == TransitionOrigin.user
+            and item.status.user_action_at is not None
+        ]
+        if user_actions:
+            chosen = max(
+                user_actions,
+                key=lambda item: (
+                    item.status.user_action_at,
+                    _version_quality(item),
+                    item.identifiers.locations,
+                ),
+            )
+        else:
+            capped = [
+                item for item in group if _version_quality(item) <= 1080
+            ]
+            pool = capped or group
+            chosen = max(
+                pool,
+                key=lambda item: (
+                    _version_quality(item),
+                    item.identifiers.locations,
+                ),
+            )
+        result.append(chosen)
+    return result
 
 
 def merge_mediaitem_data(
