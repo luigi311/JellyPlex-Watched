@@ -986,12 +986,25 @@ def _apply_manual_unwatched_item_state_db(
         item.status.user_action_at = now
     elif previous and len(previous) > 5 and previous[5]:
         # A genuine user action from an earlier cycle stays a user action on
-        # every later observation; otherwise its override would expire as soon
-        # as the state stops changing.
-        item.status.transition_origin = TransitionOrigin(previous[5])
-        item.status.user_action_at = (
-            datetime.fromisoformat(previous[6]) if previous[6] else None
-        )
+        # every later observation, but only while the same file version is
+        # present. A user origin attached to a deleted version must not be
+        # carried onto its replacement.
+        previous_locations: set[str] = set()
+        try:
+            previous_identity = json.loads(previous[0])
+            previous_locations = set(previous_identity.get("locations", []))
+        except (TypeError, ValueError):
+            previous_locations = set()
+        if previous_locations and not previous_locations.intersection(
+            item.identifiers.locations
+        ):
+            item.status.transition_origin = TransitionOrigin.observation
+            item.status.user_action_at = None
+        else:
+            item.status.transition_origin = TransitionOrigin(previous[5])
+            item.status.user_action_at = (
+                datetime.fromisoformat(previous[6]) if previous[6] else None
+            )
     else:
         item.status.transition_origin = TransitionOrigin.observation
         item.status.user_action_at = None
