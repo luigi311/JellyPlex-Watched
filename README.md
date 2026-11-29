@@ -2,6 +2,8 @@
 
 [![Codacy Badge](https://app.codacy.com/project/badge/Grade/26b47c5db63942f28f02f207f692dc85)](https://www.codacy.com/gh/luigi311/JellyPlex-Watched/dashboard?utm_source=github.com&utm_medium=referral&utm_content=luigi311/JellyPlex-Watched&utm_campaign=Badge_Grade)
 
+The test suite covers 524 cases and is enforced on every CI build with a coverage gate (`--cov-fail-under=75`).
+
 Sync watched between jellyfin, plex and emby locally
 
 > **Note:** This project is a fork of [luigi311/JellyPlex-Watched](https://github.com/luigi311/JellyPlex-Watched). The upstream maintainer has indicated they are not interested in adding support for syncing manual unwatched state between media libraries. This fork adds that functionality.
@@ -183,6 +185,15 @@ instead of silently using defaults.
 
 Dry-run now defaults to `true` for all installations, including a legacy file
 without `DRYRUN`. Set `DRYRUN=false` or `dryrun: false` to apply watched updates.
+
+Plex library scans are intentionally unbounded by default: every item in a
+library is fetched with `section.search()` so cross-server state comparisons
+never silently skip a library. Two optional YAML settings change that for very
+large libraries. `plex_library_page_size` fetches results page-by-page via
+`container_start`/`container_size` instead of one call; it visits every item.
+`plex_library_max_items` sets an explicit per-section cap and logs a warning
+when a library is truncated, so a cap is always visible in the logs. Both
+default to `null` (no pagination, no cap).
 
 `DEBUG` is a supported boolean alias added with the settings migration. If
 your shell uses it for another tool (for example `DEBUG=app:*`), unset it or

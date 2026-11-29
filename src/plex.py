@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from math import floor
+from typing import Any
 
 import requests
 from loguru import logger
@@ -21,6 +22,7 @@ from src.progress import ProgressLogger
 from src.settings import AppSettings, PlexSettings
 from src.watched import (
     STATE_ENV,
+    WATCHED_TIME_THRESHOLD_MS,
     LibraryData,
     MediaIdentifiers,
     MediaItem,
@@ -36,6 +38,11 @@ from src.watched import (
     resulting_media_item,
     was_previously_watched,
 )
+
+
+def _error_reason(error: BaseException) -> str:
+    """Return only the exception class name; adapter errors may contain credentials."""
+    return type(error).__name__
 
 
 # Bypass hostname validation for ssl. Taken from https://github.com/pkkid/python-plexapi/issues/143#issuecomment-775485186
@@ -139,6 +146,45 @@ def get_mediaitem(
     )
 
 
+def _search_library_items(
+    section: Any,
+    settings: AppSettings,
+) -> list[Any]:
+    """Fetch every item from one Plex library section.
+
+    With ``plex_library_page_size`` unset this performs one unbounded
+    ``section.search()`` call (the pre-existing behavior: every item is loaded so
+    complete -> partial transitions and catalogs are never silently truncated).
+    When set, results are walked page-by-page via ``container_start``/``container_size``
+    and an optional ``plex_library_max_items`` cap truncates the result with a log
+    warning so runaway libraries cannot consume unbounded memory.
+    """
+    page_size = settings.plex_library_page_size
+    max_items = settings.plex_library_max_items
+    if page_size is None and max_items is None:
+        return section.search()
+    page_size = page_size or 1000
+
+    collected: list[Any] = []
+    start = 0
+    while True:
+        page = section.search(container_start=start, container_size=page_size)
+        if not page:
+            break
+        collected.extend(page)
+        if max_items is not None and len(collected) >= max_items:
+            logger.warning(
+                "Plex: library scan truncated at %d items by plex_library_max_items; "
+                "results beyond the cap were not examined.",
+                max_items,
+            )
+            break
+        if len(page) < page_size:
+            break
+        start += page_size
+    return collected[:max_items] if max_items is not None else collected
+
+
 # class plex accept base url and token and username and password but default with none
 class Plex:
     @property
@@ -184,6 +230,10 @@ class Plex:
                 "the 'username'/'password'/'servername' triple."
             )
 
+        # plexapi exposes the effective base URL only through the private
+        # ``_baseurl`` attribute. settings.baseurl may be None on account
+        # discovery logins (resource.connect() resolves it), so cache what
+        # plexapi resolved here rather than trusting the configured field.
         self.base_url: str = self.plex._baseurl
 
         if server_settings.account_token:
@@ -216,9 +266,9 @@ class Plex:
         except Exception as e:
             if user_name:
                 msg = f"Failed to login via plex account {user_name}"
-                logger.error(f"Plex: Failed to login, {msg}, Error: {e}")
+                logger.error(f"Plex: Failed to login, {msg}, Error: {_error_reason(e)}")
             else:
-                logger.error(f"Plex: Failed to login, Error: {e}")
+                logger.error(f"Plex: Failed to login, Error: {_error_reason(e)}")
             raise
 
     def info(self) -> str:
@@ -233,7 +283,7 @@ class Plex:
 
             return users
         except Exception as e:
-            logger.error(f"Plex: Failed to get users, Error: {e}")
+            logger.error(f"Plex: Failed to get users, Error: {_error_reason(e)}")
             raise
 
     def get_libraries(self) -> dict[str, str]:
@@ -259,7 +309,7 @@ class Plex:
 
             return output
         except Exception as e:
-            logger.error(f"Plex: Failed to get libraries, Error: {e}")
+            logger.error(f"Plex: Failed to get libraries, Error: {_error_reason(e)}")
             raise
 
     def get_user_libraries(
@@ -316,7 +366,7 @@ class Plex:
             library_videos = user_plex.library.section(library.title)
 
             if library.type == "movie":
-                videos = library_videos.search()
+                videos = _search_library_items(library_videos, self.app_settings)
                 progress = ProgressLogger(
                     self.server_settings.name,
                     f"Building watched list for {library.title} movies",
@@ -336,8 +386,10 @@ class Plex:
                     )
                     if (
                         video.isWatched
-                        or video.viewOffset >= 60000
-                        or was_previously_watched(video_item, self.env)
+                        or video.viewOffset >= WATCHED_TIME_THRESHOLD_MS
+                        or was_previously_watched(
+                            video_item, self.env, self.server_settings.name
+                        )
                     ):
                         watched.movies.append(video_item)
                     progress.update(index)
@@ -346,7 +398,7 @@ class Plex:
                 # Keep track of processed shows to reduce duplicate shows
                 shows = []
                 processed_show_keys = set()
-                for show in library_videos.search():
+                for show in _search_library_items(library_videos, self.app_settings):
                     if show.key in processed_show_keys:
                         continue
                     processed_show_keys.add(show.key)
@@ -377,8 +429,10 @@ class Plex:
                         )
                         if (
                             episode.isWatched
-                            or episode.viewOffset >= 60_000
-                            or was_previously_watched(episode_item, self.env)
+                            or episode.viewOffset >= WATCHED_TIME_THRESHOLD_MS
+                            or was_previously_watched(
+                                episode_item, self.env, self.server_settings.name
+                            )
                         ):
                             episode_mediaitem.append(episode_item)
 
@@ -438,7 +492,7 @@ class Plex:
             library = user_plex.library.section(library_name)
             catalog = LibraryData(title=library_name)
             if library.type == "movie":
-                movies = library.search()
+                movies = _search_library_items(library, self.app_settings)
                 progress = ProgressLogger(
                     self.server_settings.name,
                     f"Building media catalog for {library_name} movies",
@@ -456,7 +510,7 @@ class Plex:
                     )
                     progress.update(index)
             elif library.type == "show":
-                shows = library.search()
+                shows = _search_library_items(library, self.app_settings)
                 progress = ProgressLogger(
                     self.server_settings.name,
                     f"Building media catalog for {library_name} shows",
@@ -579,8 +633,10 @@ class Plex:
                         )
                         if not (
                             item.status.completed
-                            or item.status.time >= 60_000
-                            or was_previously_watched(item, self.env)
+                            or item.status.time >= WATCHED_TIME_THRESHOLD_MS
+                            or was_previously_watched(
+                                item, self.env, self.server_settings.name
+                            )
                         ):
                             item = item.model_copy(
                                 update={
@@ -642,8 +698,10 @@ class Plex:
                                 watched_episode_count += 1
                             if not (
                                 item.status.completed
-                                or item.status.time >= 60_000
-                                or was_previously_watched(item, self.env)
+                                or item.status.time >= WATCHED_TIME_THRESHOLD_MS
+                                or was_previously_watched(
+                                    item, self.env, self.server_settings.name
+                                )
                             ):
                                 item = item.model_copy(
                                     update={
@@ -768,7 +826,7 @@ class Plex:
 
             return users_watched
         except Exception as e:  # noqa: BLE001
-            logger.error(f"Plex: Failed to get users watched, Error: {e}")
+            logger.error(f"Plex: Failed to get users watched, Error: {_error_reason(e)}")
             return {}
 
     def update_user_watched(
@@ -849,10 +907,10 @@ class Plex:
         if library_data.movies:
             # Search for Plex movies that are currently marked as unwatched.
             try:
-                plex_movies = library_section.search()
+                plex_movies = _search_library_items(library_section, self.app_settings)
             except Exception as error:  # noqa: BLE001
                 logger.error(
-                    f"Plex: Failed to find movies for {user.title} in {library_name}, Error: {error}"
+                    f"Plex: Failed to find movies for {user.title} in {library_name}, Error: {_error_reason(error)}"
                 )
                 for movie in library_data.movies:
                     add_outcome("uncertain", movie, reason="movie discovery failed")
@@ -899,14 +957,14 @@ class Plex:
                                     )
                                 except Exception as e:  # noqa: BLE001
                                     logger.error(
-                                        f"Plex: Failed to mark {plex_movie.title} as watched, Error: {e}"
+                                        f"Plex: Failed to mark {plex_movie.title} as watched, Error: {_error_reason(e)}"
                                     )
                                     add_outcome(
                                         "failed",
                                         stored_movie,
                                         completed=True,
                                         target_item_id=target_item_id,
-                                        reason=str(e),
+                                        reason=_error_reason(e),
                                     )
                                     continue
 
@@ -961,14 +1019,14 @@ class Plex:
                                     )
                                 except Exception as e:  # noqa: BLE001
                                     logger.error(
-                                        f"Plex: Failed to mark {plex_movie.title} as unwatched, Error: {e}"
+                                        f"Plex: Failed to mark {plex_movie.title} as unwatched, Error: {_error_reason(e)}"
                                     )
                                     add_outcome(
                                         "failed",
                                         stored_movie,
                                         completed=False,
                                         target_item_id=target_item_id,
-                                        reason=str(e),
+                                        reason=_error_reason(e),
                                     )
                                     continue
 
@@ -1013,14 +1071,14 @@ class Plex:
                                     )
                                 except Exception as e:  # noqa: BLE001
                                     logger.error(
-                                        f"Plex: Failed to update {plex_movie.title} timeline, Error: {e}"
+                                        f"Plex: Failed to update {plex_movie.title} timeline, Error: {_error_reason(e)}"
                                     )
                                     add_outcome(
                                         "failed",
                                         stored_movie,
                                         completed=False,
                                         target_item_id=target_item_id,
-                                        reason=str(e),
+                                        reason=_error_reason(e),
                                     )
                                     continue
 
@@ -1053,10 +1111,10 @@ class Plex:
         if library_data.series:
             # For each Plex show in the library section:
             try:
-                plex_shows = library_section.search()
+                plex_shows = _search_library_items(library_section, self.app_settings)
             except Exception as error:  # noqa: BLE001
                 logger.error(
-                    f"Plex: Failed to find shows for {user.title} in {library_name}, Error: {error}"
+                    f"Plex: Failed to find shows for {user.title} in {library_name}, Error: {_error_reason(error)}"
                 )
                 for series in library_data.series:
                     for episode in series.episodes:
@@ -1088,7 +1146,7 @@ class Plex:
                             plex_episodes = plex_show.episodes()
                         except Exception as error:  # noqa: BLE001
                             logger.error(
-                                f"Plex: Failed to find episodes for {user.title} in {library_name} {plex_show.title}, Error: {error}"
+                                f"Plex: Failed to find episodes for {user.title} in {library_name} {plex_show.title}, Error: {_error_reason(error)}"
                             )
                             for episode_index, stored_ep in enumerate(
                                 stored_series.episodes
@@ -1147,7 +1205,7 @@ class Plex:
                                                 )
                                             except Exception as e:  # noqa: BLE001
                                                 logger.error(
-                                                    f"Plex: Failed to mark {plex_show.title} {plex_episode.title} as watched, Error: {e}"
+                                                    f"Plex: Failed to mark {plex_show.title} {plex_episode.title} as watched, Error: {_error_reason(e)}"
                                                 )
                                                 add_outcome(
                                                     "failed",
@@ -1155,7 +1213,7 @@ class Plex:
                                                     completed=True,
                                                     series_identifiers=stored_series.identifiers,
                                                     target_item_id=target_item_id,
-                                                    reason=str(e),
+                                                    reason=_error_reason(e),
                                                 )
                                                 continue
 
@@ -1214,7 +1272,7 @@ class Plex:
                                                 )
                                             except Exception as e:  # noqa: BLE001
                                                 logger.error(
-                                                    f"Plex: Failed to mark {plex_show.title} {plex_episode.title} as unwatched, Error: {e}"
+                                                    f"Plex: Failed to mark {plex_show.title} {plex_episode.title} as unwatched, Error: {_error_reason(e)}"
                                                 )
                                                 add_outcome(
                                                     "failed",
@@ -1222,7 +1280,7 @@ class Plex:
                                                     completed=False,
                                                     series_identifiers=stored_series.identifiers,
                                                     target_item_id=target_item_id,
-                                                    reason=str(e),
+                                                    reason=_error_reason(e),
                                                 )
                                                 continue
 
@@ -1273,7 +1331,7 @@ class Plex:
                                                 )
                                             except Exception as e:  # noqa: BLE001
                                                 logger.error(
-                                                    f"Plex: Failed to update {plex_show.title} {plex_episode.title} timeline, Error: {e}"
+                                                    f"Plex: Failed to update {plex_show.title} {plex_episode.title} timeline, Error: {_error_reason(e)}"
                                                 )
                                                 add_outcome(
                                                     "failed",
@@ -1281,7 +1339,7 @@ class Plex:
                                                     completed=False,
                                                     series_identifiers=stored_series.identifiers,
                                                     target_item_id=target_item_id,
-                                                    reason=str(e),
+                                                    reason=_error_reason(e),
                                                 )
                                                 continue
 

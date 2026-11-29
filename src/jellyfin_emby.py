@@ -2,15 +2,43 @@
 
 from __future__ import annotations
 
+import re
+import time
 import traceback
+from collections.abc import Callable
 from datetime import UTC, datetime
 from math import floor
 from typing import Any, Literal
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 
 import requests
 from loguru import logger
 from packaging.version import Version, parse
+
+_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+# Jellyfin/Emby item/user IDs are opaque server tokens. Anything that could
+# reshape a URL path or query is rejected before interpolation.
+_MAX_RESPONSE_BODY_BYTES = 20 * 1024 * 1024
+_WRITE_MAX_ATTEMPTS = 3
+_WRITE_BACKOFF_BASE_SECONDS = 0.5
+
+
+def _encode_path_id(value: object, field: str = "id") -> str:
+    """Validate a server-supplied ID and URL-encode it for path interpolation."""
+    if value is None or not isinstance(value, str) or not _ID_RE.match(value):
+        raise ValueError(f"invalid {field}: {value!r}")
+    return quote(value, safe="")
+
+
+def _read_json_body(response: requests.Response, operation: str) -> Any:
+    """Parse a response body only after enforcing the inbound size cap."""
+    body = response.content
+    if len(body) > _MAX_RESPONSE_BODY_BYTES:
+        raise ValueError(
+            f"{operation} response body exceeds size cap "
+            f"({len(body)} bytes > {_MAX_RESPONSE_BODY_BYTES})"
+        )
+    return response.json()
 
 from src.functions import (
     filename_from_any_path,
@@ -159,6 +187,30 @@ class JellyfinEmby:
         """Return whether this adapter's configured version supports position writes."""
         return server_version >= self.partial_update_min_version
 
+    def _write_with_retry(self, operation: Callable[[], Any], label: str = "write") -> None:
+        """Run `operation` with bounded retries and exponential backoff.
+
+        Transient write failures are retried up to _WRITE_MAX_ATTEMPTS times,
+        doubling the wait after each attempt. The last error is raised so the
+        caller can report a single "failed" outcome instead of aborting.
+        """
+        last_error: Exception | None = None
+        for attempt in range(1, _WRITE_MAX_ATTEMPTS + 1):
+            try:
+                return operation()
+            except Exception as error:  # noqa: BLE001 - retry on any write failure
+                last_error = error
+                if attempt == _WRITE_MAX_ATTEMPTS:
+                    break
+                delay = _WRITE_BACKOFF_BASE_SECONDS * 2 ** (attempt - 1)
+                logger.warning(
+                    f"{self.server_type}: {label} attempt {attempt} failed: {error}; "
+                    f"retrying in {delay}s"
+                )
+                time.sleep(delay)
+        assert last_error is not None
+        raise last_error
+
     def query(
         self,
         query: str,
@@ -168,6 +220,7 @@ class JellyfinEmby:
     ) -> list[dict[str, Any]] | dict[str, Any] | None:
         try:
             results = None
+            response: requests.Response | None = None
 
             if query_type == "get":
                 response = self.session.get(
@@ -183,7 +236,7 @@ class JellyfinEmby:
                 if response.status_code == 204:
                     results = None
                 else:
-                    results = response.json()
+                    results = _read_json_body(response, query_type.upper())
 
             elif query_type == "post":
                 response = self.session.post(
@@ -200,7 +253,7 @@ class JellyfinEmby:
                 if response.status_code == 204:
                     results = None
                 else:
-                    results = response.json()
+                    results = _read_json_body(response, query_type.upper())
 
             if results and not isinstance(results, (list, dict)):
                 raise TypeError("Query result is not of type list or dict")
@@ -212,10 +265,41 @@ class JellyfinEmby:
             return results
 
         except Exception as e:
+            status_code = getattr(response, "status_code", None)
             logger.error(
-                f"{self.server_type}: Query {query_type} {query}\nResults {results}\n{e}",
+                f"{self.server_type}: Query {query_type} {query} failed "
+                f"(status={status_code}): {e}"
             )
             raise
+
+    def _query_paginated(self, base_query: str) -> list[dict[str, Any]] | None:
+        """Return every item from a paged Jellyfin/Items-style listing.
+
+        Each page enforces `Limit` so catalog/watch fetches never materialize
+        a whole library in one response; pages are followed with `StartIndex`
+        until `TotalRecordCount` is reached or a short page arrives. Returns
+        None when the first page is not a usable listing (keeps empty history
+        distinct from an invalid response).
+        """
+        items: list[dict[str, Any]] = []
+        start_index = 0
+        page_limit = 1000
+        while True:
+            separator = "&" if "?" in base_query else "?"
+            query = f"{base_query}{separator}Limit={page_limit}&StartIndex={start_index}"
+            response = self.query(query, "get")
+            if not isinstance(response, dict):
+                return None
+            page = response.get("Items")
+            if not isinstance(page, list):
+                return None if start_index == 0 else items
+            items.extend(page)
+            total = response.get("TotalRecordCount")
+            if len(page) < page_limit or (
+                isinstance(total, int) and start_index + len(page) >= total
+            ):
+                return items
+            start_index += len(page)
 
     def info(
         self, name_only: bool = False, version_only: bool = False
@@ -394,16 +478,12 @@ class JellyfinEmby:
         library_id = library["Id"]
         catalog = LibraryData(title=library_title)
         if library_type == "movies":
-            response = self.query(
+            items = self._query_paginated(
                 f"/Users/{user_id}/Items"
-                + f"?ParentId={library_id}&IncludeItemTypes=Movie&CollapseBoxSetItems=false&Recursive=True&Fields=ProviderIds,Path,UserData,UserDataLastPlayedDate",
-                "get",
+                + f"?ParentId={library_id}&IncludeItemTypes=Movie&CollapseBoxSetItems=false&Recursive=True&Fields=ProviderIds,Path,UserData,UserDataLastPlayedData"
             )
-            if not isinstance(response, dict) or not isinstance(
-                response.get("Items"), list
-            ):
+            if items is None:
                 return None
-            items = response["Items"]
             progress = ProgressLogger(
                 self.server_settings.name,
                 f"Building media catalog for {library_title} movies",
@@ -423,16 +503,12 @@ class JellyfinEmby:
                 progress.update(index)
             return catalog
 
-        response = self.query(
+        shows = self._query_paginated(
             f"/Users/{user_id}/Items"
-            + f"?ParentId={library_id}&isPlaceHolder=false&IncludeItemTypes=Series&Recursive=True&Fields=ProviderIds,Path",
-            "get",
+            + f"?ParentId={library_id}&isPlaceHolder=false&IncludeItemTypes=Series&Recursive=True&Fields=ProviderIds,Path"
         )
-        if not isinstance(response, dict) or not isinstance(
-            response.get("Items"), list
-        ):
+        if shows is None:
             return None
-        shows = response["Items"]
         progress = ProgressLogger(
             self.server_settings.name,
             f"Building media catalog for {library_title} shows",
@@ -733,18 +809,12 @@ class JellyfinEmby:
 
             # Movies
             if library_type == "movies":
-                movie_items_response = self.query(
+                movie_items = self._query_paginated(
                     f"/Users/{user_id}/Items"
-                    + f"?ParentId={library_id}&IncludeItemTypes=Movie&CollapseBoxSetItems=false&Recursive=True&Fields=ItemCounts,ProviderIds,Path,UserData,UserDataLastPlayedDate",
-                    "get",
+                    + f"?ParentId={library_id}&IncludeItemTypes=Movie&CollapseBoxSetItems=false&Recursive=True&Fields=ItemCounts,ProviderIds,Path,UserData,UserDataLastPlayedDate"
                 )
-
-                if not isinstance(movie_items_response, dict) or not isinstance(
-                    movie_items_response.get("Items"), list
-                ):
+                if movie_items is None:
                     return None
-
-                movie_items = movie_items_response.get("Items", [])
                 progress = ProgressLogger(
                     self.server_settings.name,
                     f"Building watched list for {library_title} movies",
@@ -780,20 +850,18 @@ class JellyfinEmby:
             # TV Shows
             if library_type == "tvshows":
                 # Retrieve a list of watched TV shows
-                all_shows = self.query(
+                all_shows = self._query_paginated(
                     f"/Users/{user_id}/Items"
-                    + f"?ParentId={library_id}&isPlaceHolder=false&IncludeItemTypes=Series&Recursive=True&Fields=ProviderIds,Path,RecursiveItemCount",
-                    "get",
+                    + f"?ParentId={library_id}&isPlaceHolder=false&IncludeItemTypes=Series&Recursive=True&Fields=ProviderIds,Path,RecursiveItemCount"
                 )
-
-                if not isinstance(all_shows, dict) or not isinstance(all_shows.get("Items"), list):
+                if all_shows is None:
                     logger.debug(
                         f"{self.server_type}: Failed to get shows for {user_name} in {library_title}"
                     )
                     return None
 
                 # Retrieve watched, partially watched, and previously tracked episodes.
-                shows = all_shows.get("Items", [])
+                shows = all_shows
                 progress = ProgressLogger(
                     self.server_settings.name,
                     f"Building watched list for {library_title} shows",
@@ -1016,17 +1084,38 @@ class JellyfinEmby:
                 )
             )
 
-        def mark_watched(item_id: str, viewed_date: str) -> None:
+        def mark_watched(item_id: str | None, viewed_date: str) -> None:
+            encoded_item_id = _encode_path_id(item_id, "item_id")
+            encoded_user_id = _encode_path_id(user_id, "user_id")
             if self.server_type == "Jellyfin":
                 date_played = urlencode({"datePlayed": viewed_date})
                 self.query(
-                    f"/Users/{user_id}/PlayedItems/{item_id}?{date_played}",
+                    f"/Users/{encoded_user_id}/PlayedItems/{encoded_item_id}?{date_played}",
                     "post",
                 )
+                # PlayedItems records the play but carries no playback position;
+                # position is written through UserData when the server supports
+                # partial updates (update_partial). Confirm the play was actually
+                # recorded so an "applied" outcome never describes a write the
+                # server ignored. An explicit Played=false rejects the write;
+                # an opaque shape without a Played field is not treated as
+                # evidence either way.
+                user_data = self.query(
+                    f"/Users/{encoded_user_id}/Items/{encoded_item_id}/UserData",
+                    "get",
+                )
+                if (
+                    isinstance(user_data, dict)
+                    and "Played" in user_data
+                    and not user_data.get("Played")
+                ):
+                    raise RuntimeError(
+                        f"Jellyfin did not record Played=true for item {item_id}"
+                    )
                 return
 
             self.query(
-                f"/Users/{user_id}/Items/{item_id}/UserData",
+                f"/Users/{encoded_user_id}/Items/{encoded_item_id}/UserData",
                 "post",
                 json={
                     "PlayCount": 1,
@@ -1035,6 +1124,216 @@ class JellyfinEmby:
                     "LastPlayedDate": viewed_date,
                 },
             )
+
+        def process_item(
+            server_item: dict[str, Any],
+            stored_item: MediaItem,
+            identifiers: MediaIdentifiers,
+            series_identifiers: MediaIdentifiers | None,
+            target_item_id: str | None,
+            item_name: str,
+            *,
+            log_unwatched: bool = False,
+            log_show: str | None = None,
+            log_episode: str | None = None,
+        ) -> None:
+            """Decide completed / unwatched / partial for one matched item and write it.
+
+            Shared by the movie and episode branches so the write decision
+            cannot drift between them. Writes are retried with exponential
+            backoff; a failure is logged and reported as "failed" without
+            aborting the rest of the batch.
+            """
+            viewed_date: str = stored_item.status.viewed_date.isoformat(
+                timespec="milliseconds"
+            ).replace("+00:00", "Z")
+            current_data = server_item.get("UserData") or {}
+            status = stored_item.status
+            show_for_log = log_show if log_show is not None else item_name
+
+            def finish(
+                outcome_status: WriteOutcomeStatus,
+                *,
+                completed: bool | None = None,
+                reason: str | None = None,
+            ) -> None:
+                add_outcome(
+                    outcome_status,
+                    stored_item,
+                    completed=completed,
+                    target_identifiers=identifiers,
+                    series_identifiers=series_identifiers,
+                    target_item_id=target_item_id,
+                    reason=reason,
+                )
+
+            if status.completed:
+                if current_data.get("Played") and not current_data.get(
+                    "PlaybackPositionTicks", 0
+                ):
+                    finish("skipped", reason="already watched")
+                    return
+                msg = (
+                    f"{self.server_type} [{self.server_settings.name}]: {item_name}"
+                    f" as watched for {user_name} in {library_name}"
+                )
+                if not dryrun:
+                    try:
+                        self._write_with_retry(
+                            lambda: mark_watched(target_item_id, viewed_date),
+                            label=f"mark {item_name} watched",
+                        )
+                        record_pending_sync(
+                            self.env,
+                            stored_item,
+                            self.server_settings.name,
+                            MediaItem(identifiers=identifiers, status=status),
+                        )
+                    except Exception as error:  # noqa: BLE001
+                        logger.error(
+                            f"{self.server_type}: Failed to mark {item_name} as watched, Error: {error}"
+                        )
+                        finish("failed", completed=True, reason=str(error))
+                        return
+                logger.success(f"{'[DRYRUN] ' if dryrun else ''}{msg}")
+                log_marked(
+                    self.server_type,
+                    self.server_name,
+                    user_name,
+                    library_name,
+                    show_for_log,
+                    episode=log_episode,
+                    mark_file=self.app_settings.mark_file,
+                )
+                finish(
+                    "skipped" if dryrun else "applied",
+                    completed=True,
+                    reason="dry-run" if dryrun else None,
+                )
+                return
+
+            if status.manually_unwatched and status.manual_unwatched_at is not None:
+                if (
+                    not current_data.get("Played")
+                    and current_data.get("PlaybackPositionTicks", 0) <= 100_000_000
+                ):
+                    finish("skipped", reason="already unwatched")
+                    return
+                msg = (
+                    f"{self.server_type} [{self.server_settings.name}]: {item_name}"
+                    f" as unwatched for {user_name} in {library_name}"
+                )
+                if not dryrun:
+                    user_data_payload = {
+                        "PlayCount": 0,
+                        "Played": False,
+                        "PlaybackPositionTicks": 0,
+                        "LastPlayedDate": viewed_date,
+                    }
+                    try:
+                        self._write_with_retry(
+                            lambda: self.query(
+                                f"/Users/{_encode_path_id(user_id, 'user_id')}/Items/"
+                                f"{_encode_path_id(target_item_id, 'item_id')}/UserData",
+                                "post",
+                                json=user_data_payload,
+                            ),
+                            label=f"mark {item_name} unwatched",
+                        )
+                        record_pending_sync(
+                            self.env,
+                            stored_item,
+                            self.server_settings.name,
+                            MediaItem(identifiers=identifiers, status=status),
+                        )
+                    except Exception as error:  # noqa: BLE001
+                        logger.error(
+                            f"{self.server_type}: Failed to mark {item_name} as unwatched, Error: {error}"
+                        )
+                        finish("failed", completed=False, reason=str(error))
+                        return
+                logger.success(f"{'[DRYRUN] ' if dryrun else ''}{msg}")
+                if log_unwatched:
+                    log_marked(
+                        self.server_type,
+                        self.server_name,
+                        user_name,
+                        library_name,
+                        show_for_log,
+                        episode=log_episode,
+                        mark_file=self.app_settings.mark_file,
+                    )
+                finish(
+                    "skipped" if dryrun else "applied",
+                    completed=False,
+                    reason="dry-run" if dryrun else None,
+                )
+                return
+
+            if self.update_partial:
+                if (
+                    not current_data.get("Played")
+                    and abs(
+                        current_data.get("PlaybackPositionTicks", 0) // 10_000
+                        - status.time
+                    )
+                    <= 10_000
+                ):
+                    finish("skipped", reason="progress already matches")
+                    return
+                msg = (
+                    f"{self.server_type} [{self.server_settings.name}]: {item_name}"
+                    f" as partially watched for {floor(status.time / 60_000)} minutes"
+                    f" for {user_name} in {library_name}"
+                )
+                if not dryrun:
+                    user_data_payload = {
+                        "PlayCount": 0,
+                        "Played": False,
+                        "PlaybackPositionTicks": status.time * 10_000,
+                        "LastPlayedDate": viewed_date,
+                    }
+                    try:
+                        self._write_with_retry(
+                            lambda: self.query(
+                                f"/Users/{_encode_path_id(user_id, 'user_id')}/Items/"
+                                f"{_encode_path_id(target_item_id, 'item_id')}/UserData",
+                                "post",
+                                json=user_data_payload,
+                            ),
+                            label=f"update {item_name} timeline",
+                        )
+                        record_pending_sync(
+                            self.env,
+                            stored_item,
+                            self.server_settings.name,
+                            MediaItem(identifiers=identifiers, status=status),
+                        )
+                    except Exception as error:  # noqa: BLE001
+                        logger.error(
+                            f"{self.server_type}: Failed to update {item_name} timeline, Error: {error}"
+                        )
+                        finish("failed", completed=False, reason=str(error))
+                        return
+                logger.success(f"{'[DRYRUN] ' if dryrun else ''}{msg}")
+                log_marked(
+                    self.server_type,
+                    self.server_name,
+                    user_name,
+                    library_name,
+                    show_for_log,
+                    episode=log_episode,
+                    duration=floor(status.time / 60_000),
+                    mark_file=self.app_settings.mark_file,
+                )
+                finish(
+                    "skipped" if dryrun else "applied",
+                    completed=False,
+                    reason="dry-run" if dryrun else None,
+                )
+                return
+
+            finish("unsupported", reason="partial updates are unsupported")
 
         # If there are no movies or shows to update, exit early.
         if not library_data.series and not library_data.movies:
@@ -1083,218 +1382,19 @@ class JellyfinEmby:
                             continue
 
                         matched_movies.add(movie_index)
-                        jellyfin_video_id = jellyfin_video.get("Id")
-                        target_item_id = jellyfin_video_id
-                        viewed_date: str = stored_movie.status.viewed_date.isoformat(
-                            timespec="milliseconds"
-                        ).replace("+00:00", "Z")
-
-                        if stored_movie.status.completed:
-                            current_data = jellyfin_video.get("UserData") or {}
-                            if current_data.get("Played") and not current_data.get(
-                                "PlaybackPositionTicks", 0
-                            ):
-                                add_outcome(
-                                    "skipped",
-                                    stored_movie,
-                                    target_identifiers=jelly_identifiers,
-                                    target_item_id=target_item_id,
-                                    reason="already watched",
-                                )
-                                break
-                            msg = f"{self.server_type} [{self.server_settings.name}]: {jellyfin_video.get('Name')} as watched for {user_name} in {library_name}"
-                            if not dryrun:
-                                try:
-                                    if jellyfin_video_id is None:
-                                        raise ValueError("destination item has no ID")
-                                    mark_watched(jellyfin_video_id, viewed_date)
-                                    record_pending_sync(
-                                        self.env,
-                                        stored_movie,
-                                        self.server_settings.name,
-                                        MediaItem(
-                                            identifiers=jelly_identifiers,
-                                            status=stored_movie.status,
-                                        ),
-                                    )
-                                except Exception as error:  # noqa: BLE001 - Keep SDK discovery and write failures local to this batch.
-                                    logger.error(
-                                        f"{self.server_type}: Failed to mark {jellyfin_video.get('Name')} as watched, Error: {error}"
-                                    )
-                                    add_outcome(
-                                        "failed",
-                                        stored_movie,
-                                        completed=True,
-                                        target_item_id=target_item_id,
-                                        reason=str(error),
-                                    )
-                                    break
-
-                            logger.success(f"{'[DRYRUN] ' if dryrun else ''}{msg}")
-                            log_marked(
-                                self.server_type,
-                                self.server_name,
-                                user_name,
-                                library_name,
-                                jellyfin_video.get("Name"),
-                                mark_file=self.app_settings.mark_file,
-                            )
-                            add_outcome(
-                                "skipped" if dryrun else "applied",
-                                stored_movie,
-                                completed=True,
-                                target_identifiers=jelly_identifiers,
-                                target_item_id=target_item_id,
-                                reason="dry-run" if dryrun else None,
-                            )
-                        elif (
-                            stored_movie.status.manually_unwatched
-                            and stored_movie.status.manual_unwatched_at is not None
-                        ):
-                            current_data = jellyfin_video.get("UserData") or {}
-                            if (
-                                not current_data.get("Played")
-                                and current_data.get("PlaybackPositionTicks", 0)
-                                <= 100_000_000
-                            ):
-                                add_outcome(
-                                    "skipped",
-                                    stored_movie,
-                                    target_identifiers=jelly_identifiers,
-                                    target_item_id=target_item_id,
-                                    reason="already unwatched",
-                                )
-                                break
-                            msg = f"{self.server_type} [{self.server_settings.name}]: {jellyfin_video.get('Name')} as unwatched for {user_name} in {library_name}"
-                            if not dryrun:
-                                user_data_payload = {
-                                    "PlayCount": 0,
-                                    "Played": False,
-                                    "PlaybackPositionTicks": 0,
-                                    "LastPlayedDate": viewed_date,
-                                }
-                                try:
-                                    if jellyfin_video_id is None:
-                                        raise ValueError("destination item has no ID")
-                                    self.query(
-                                        f"/Users/{user_id}/Items/{jellyfin_video_id}/UserData",
-                                        "post",
-                                        json=user_data_payload,
-                                    )
-                                    record_pending_sync(
-                                        self.env,
-                                        stored_movie,
-                                        self.server_settings.name,
-                                        MediaItem(
-                                            identifiers=jelly_identifiers,
-                                            status=stored_movie.status,
-                                        ),
-                                    )
-                                except Exception as error:  # noqa: BLE001
-                                    logger.error(
-                                        f"{self.server_type}: Failed to mark {jellyfin_video.get('Name')} as unwatched, Error: {error}"
-                                    )
-                                    add_outcome(
-                                        "failed",
-                                        stored_movie,
-                                        completed=False,
-                                        target_item_id=target_item_id,
-                                        reason=str(error),
-                                    )
-                                    break
-
-                            logger.success(f"{'[DRYRUN] ' if dryrun else ''}{msg}")
-                            add_outcome(
-                                "skipped" if dryrun else "applied",
-                                stored_movie,
-                                completed=False,
-                                target_identifiers=jelly_identifiers,
-                                target_item_id=target_item_id,
-                                reason="dry-run" if dryrun else None,
-                            )
-                        elif self.update_partial:
-                            current_data = jellyfin_video.get("UserData") or {}
-                            if (
-                                not current_data.get("Played")
-                                and abs(
-                                    current_data.get("PlaybackPositionTicks", 0)
-                                    // 10_000
-                                    - stored_movie.status.time
-                                )
-                                <= 10_000
-                            ):
-                                add_outcome(
-                                    "skipped",
-                                    stored_movie,
-                                    target_identifiers=jelly_identifiers,
-                                    target_item_id=target_item_id,
-                                    reason="progress already matches",
-                                )
-                                break
-                            msg = f"{self.server_type} [{self.server_settings.name}]: {jellyfin_video.get('Name')} as partially watched for {floor(stored_movie.status.time / 60_000)} minutes for {user_name} in {library_name}"
-                            if not dryrun:
-                                user_data_payload = {
-                                    "PlayCount": 0,
-                                    "Played": False,
-                                    "PlaybackPositionTicks": stored_movie.status.time
-                                    * 10_000,
-                                    "LastPlayedDate": viewed_date,
-                                }
-                                try:
-                                    if jellyfin_video_id is None:
-                                        raise ValueError("destination item has no ID")
-                                    self.query(
-                                        f"/Users/{user_id}/Items/{jellyfin_video_id}/UserData",
-                                        "post",
-                                        json=user_data_payload,
-                                    )
-                                    record_pending_sync(
-                                        self.env,
-                                        stored_movie,
-                                        self.server_settings.name,
-                                        MediaItem(
-                                            identifiers=jelly_identifiers,
-                                            status=stored_movie.status,
-                                        ),
-                                    )
-                                except Exception as error:  # noqa: BLE001 - Keep SDK discovery and write failures local to this batch.
-                                    logger.error(
-                                        f"{self.server_type}: Failed to update {jellyfin_video.get('Name')} timeline, Error: {error}"
-                                    )
-                                    add_outcome(
-                                        "failed",
-                                        stored_movie,
-                                        completed=False,
-                                        target_item_id=target_item_id,
-                                        reason=str(error),
-                                    )
-                                    break
-
-                            logger.success(f"{'[DRYRUN] ' if dryrun else ''}{msg}")
-                            log_marked(
-                                self.server_type,
-                                self.server_name,
-                                user_name,
-                                library_name,
-                                jellyfin_video.get("Name"),
-                                duration=floor(stored_movie.status.time / 60_000),
-                                mark_file=self.app_settings.mark_file,
-                            )
-                            add_outcome(
-                                "skipped" if dryrun else "applied",
-                                stored_movie,
-                                completed=False,
-                                target_identifiers=jelly_identifiers,
-                                target_item_id=target_item_id,
-                                reason="dry-run" if dryrun else None,
-                            )
-                        else:
-                            add_outcome(
-                                "unsupported",
-                                stored_movie,
-                                target_item_id=target_item_id,
-                                reason="partial updates are unsupported",
-                            )
+                        target_item_id = jellyfin_video.get("Id")
+                        item_name = jellyfin_video.get("Name")
+                        process_item(
+                            server_item=jellyfin_video,
+                            stored_item=stored_movie,
+                            identifiers=jelly_identifiers,
+                            series_identifiers=None,
+                            target_item_id=target_item_id,
+                            item_name=item_name,
+                        )
+                        # A matched item's fate is decided (applied/skipped/
+                        # failed/unsupported). Writes are retried and failures
+                        # logged, but one failure never aborts the batch.
                         break
 
                 for movie_index, stored_movie in enumerate(library_data.movies):
@@ -1392,262 +1492,26 @@ class JellyfinEmby:
                                     continue
 
                                 matched_episodes.add((series_index, episode_index))
-                                jellyfin_episode_id = jellyfin_episode.get("Id")
-                                target_item_id = jellyfin_episode_id
-                                viewed_date: str = stored_ep.status.viewed_date.isoformat(
-                                    timespec="milliseconds"
-                                ).replace("+00:00", "Z")
+                                target_item_id = jellyfin_episode.get("Id")
                                 episode_name = (
                                     f"{jellyfin_episode.get('SeriesName')} "
                                     f"{jellyfin_episode.get('SeasonName')} Episode "
                                     f"{jellyfin_episode.get('IndexNumber')} "
                                     f"{jellyfin_episode.get('Name')}"
                                 )
-
-                                if stored_ep.status.completed:
-                                    current_data = jellyfin_episode.get("UserData") or {}
-                                    if current_data.get(
-                                        "Played"
-                                    ) and not current_data.get("PlaybackPositionTicks", 0):
-                                        add_outcome(
-                                            "skipped",
-                                            stored_ep,
-                                            target_identifiers=jellyfin_episode_identifiers,
-                                            series_identifiers=jellyfin_show_identifiers,
-                                            target_item_id=target_item_id,
-                                            reason="already watched",
-                                        )
-                                        break
-                                    msg = (
-                                        f"{self.server_type} [{self.server_settings.name}]: "
-                                        f"{episode_name}"
-                                        + f" as watched for {user_name} in {library_name}"
-                                    )
-                                    if not dryrun:
-                                        try:
-                                            if jellyfin_episode_id is None:
-                                                raise ValueError(
-                                                    "destination episode has no ID"
-                                                )
-                                            mark_watched(
-                                                jellyfin_episode_id, viewed_date
-                                            )
-                                            record_pending_sync(
-                                                self.env,
-                                                stored_ep,
-                                                self.server_settings.name,
-                                                MediaItem(
-                                                    identifiers=jellyfin_episode_identifiers,
-                                                    status=stored_ep.status,
-                                                ),
-                                            )
-                                        except Exception as error:  # noqa: BLE001 - Keep SDK discovery and write failures local to this batch.
-                                            logger.error(
-                                                f"{self.server_type}: Failed to mark {episode_name} as watched, Error: {error}"
-                                            )
-                                            add_outcome(
-                                                "failed",
-                                                stored_ep,
-                                                completed=True,
-                                                series_identifiers=stored_series.identifiers,
-                                                target_item_id=target_item_id,
-                                                reason=str(error),
-                                            )
-                                            break
-
-                                    logger.success(
-                                        f"{'[DRYRUN] ' if dryrun else ''}{msg}"
-                                    )
-                                    log_marked(
-                                        self.server_type,
-                                        self.server_name,
-                                        user_name,
-                                        library_name,
-                                        jellyfin_episode.get("SeriesName"),
-                                        jellyfin_episode.get("Name"),
-                                        mark_file=self.app_settings.mark_file,
-                                    )
-                                    add_outcome(
-                                        "skipped" if dryrun else "applied",
-                                        stored_ep,
-                                        completed=True,
-                                        target_identifiers=jellyfin_episode_identifiers,
-                                        series_identifiers=jellyfin_show_identifiers,
-                                        target_item_id=target_item_id,
-                                        reason="dry-run" if dryrun else None,
-                                    )
-                                elif (
-                                    stored_ep.status.manually_unwatched
-                                    and stored_ep.status.manual_unwatched_at is not None
-                                ):
-                                    current_data = jellyfin_episode.get("UserData") or {}
-                                    if (
-                                        not current_data.get("Played")
-                                        and current_data.get("PlaybackPositionTicks", 0)
-                                        <= 100_000_000
-                                    ):
-                                        add_outcome(
-                                            "skipped",
-                                            stored_ep,
-                                            target_identifiers=jellyfin_episode_identifiers,
-                                            series_identifiers=jellyfin_show_identifiers,
-                                            target_item_id=target_item_id,
-                                            reason="already unwatched",
-                                        )
-                                        break
-                                    msg = (
-                                        f"{self.server_type} [{self.server_settings.name}]: "
-                                        f"{episode_name}"
-                                        + f" as unwatched for {user_name} in {library_name}"
-                                    )
-                                    if not dryrun:
-                                        user_data_payload = {
-                                            "PlayCount": 0,
-                                            "Played": False,
-                                            "PlaybackPositionTicks": 0,
-                                            "LastPlayedDate": viewed_date,
-                                        }
-                                        try:
-                                            if jellyfin_episode_id is None:
-                                                raise ValueError(
-                                                    "destination episode has no ID"
-                                                )
-                                            self.query(
-                                                f"/Users/{user_id}/Items/{jellyfin_episode_id}/UserData",
-                                                "post",
-                                                json=user_data_payload,
-                                            )
-                                            record_pending_sync(
-                                                self.env,
-                                                stored_ep,
-                                                self.server_settings.name,
-                                                MediaItem(
-                                                    identifiers=jellyfin_episode_identifiers,
-                                                    status=stored_ep.status,
-                                                ),
-                                            )
-                                        except Exception as error:  # noqa: BLE001
-                                            logger.error(
-                                                f"{self.server_type}: Failed to mark {episode_name} as unwatched, Error: {error}"
-                                            )
-                                            add_outcome(
-                                                "failed",
-                                                stored_ep,
-                                                completed=False,
-                                                series_identifiers=stored_series.identifiers,
-                                                target_item_id=target_item_id,
-                                                reason=str(error),
-                                            )
-                                            break
-
-                                    logger.success(
-                                        f"{'[DRYRUN] ' if dryrun else ''}{msg}"
-                                    )
-                                    add_outcome(
-                                        "skipped" if dryrun else "applied",
-                                        stored_ep,
-                                        completed=False,
-                                        target_identifiers=jellyfin_episode_identifiers,
-                                        series_identifiers=jellyfin_show_identifiers,
-                                        target_item_id=target_item_id,
-                                        reason="dry-run" if dryrun else None,
-                                    )
-                                elif self.update_partial:
-                                    current_data = jellyfin_episode.get("UserData") or {}
-                                    if (
-                                        not current_data.get("Played")
-                                        and abs(
-                                            current_data.get("PlaybackPositionTicks", 0)
-                                            // 10_000
-                                            - stored_ep.status.time
-                                        )
-                                        <= 10_000
-                                    ):
-                                        add_outcome(
-                                            "skipped",
-                                            stored_ep,
-                                            target_identifiers=jellyfin_episode_identifiers,
-                                            series_identifiers=jellyfin_show_identifiers,
-                                            target_item_id=target_item_id,
-                                            reason="progress already matches",
-                                        )
-                                        break
-                                    msg = (
-                                        f"{self.server_type} [{self.server_settings.name}]: "
-                                        f"{episode_name}"
-                                        + f" as partially watched for {floor(stored_ep.status.time / 60_000)} minutes for {user_name} in {library_name}"
-                                    )
-                                    if not dryrun:
-                                        user_data_payload = {
-                                            "PlayCount": 0,
-                                            "Played": False,
-                                            "PlaybackPositionTicks": stored_ep.status.time
-                                            * 10_000,
-                                            "LastPlayedDate": viewed_date,
-                                        }
-                                        try:
-                                            if jellyfin_episode_id is None:
-                                                raise ValueError(
-                                                    "destination episode has no ID"
-                                                )
-                                            self.query(
-                                                f"/Users/{user_id}/Items/{jellyfin_episode_id}/UserData",
-                                                "post",
-                                                json=user_data_payload,
-                                            )
-                                            record_pending_sync(
-                                                self.env,
-                                                stored_ep,
-                                                self.server_settings.name,
-                                                MediaItem(
-                                                    identifiers=jellyfin_episode_identifiers,
-                                                    status=stored_ep.status,
-                                                ),
-                                            )
-                                        except Exception as error:  # noqa: BLE001 - Keep SDK discovery and write failures local to this batch.
-                                            logger.error(
-                                                f"{self.server_type}: Failed to update {episode_name} timeline, Error: {error}"
-                                            )
-                                            add_outcome(
-                                                "failed",
-                                                stored_ep,
-                                                completed=False,
-                                                series_identifiers=stored_series.identifiers,
-                                                target_item_id=target_item_id,
-                                                reason=str(error),
-                                            )
-                                            break
-
-                                    logger.success(
-                                        f"{'[DRYRUN] ' if dryrun else ''}{msg}"
-                                    )
-                                    log_marked(
-                                        self.server_type,
-                                        self.server_name,
-                                        user_name,
-                                        library_name,
-                                        jellyfin_episode.get("SeriesName"),
-                                        jellyfin_episode.get("Name"),
-                                        duration=floor(stored_ep.status.time / 60_000),
-                                        mark_file=self.app_settings.mark_file,
-                                    )
-                                    add_outcome(
-                                        "skipped" if dryrun else "applied",
-                                        stored_ep,
-                                        completed=False,
-                                        target_identifiers=jellyfin_episode_identifiers,
-                                        series_identifiers=jellyfin_show_identifiers,
-                                        target_item_id=target_item_id,
-                                        reason="dry-run" if dryrun else None,
-                                    )
-                                else:
-                                    add_outcome(
-                                        "unsupported",
-                                        stored_ep,
-                                        series_identifiers=stored_series.identifiers,
-                                        target_item_id=target_item_id,
-                                        reason="partial updates are unsupported",
-                                    )
+                                process_item(
+                                    server_item=jellyfin_episode,
+                                    stored_item=stored_ep,
+                                    identifiers=jellyfin_episode_identifiers,
+                                    series_identifiers=jellyfin_show_identifiers,
+                                    target_item_id=target_item_id,
+                                    item_name=episode_name,
+                                    log_show=jellyfin_episode.get("SeriesName"),
+                                    log_episode=jellyfin_episode.get("Name"),
+                                )
+                                # A matched episode's fate is decided; a failed
+                                # write is retried and logged but never aborts
+                                # the rest of the batch.
                                 break
                         break
 

@@ -49,7 +49,7 @@ blacklist_users: []
 whitelist_users: []
 blacklist_libraries: []
 whitelist_libraries: []
-blacklist_library_types: ["music", "photos"]
+blacklist_library_types: []
 whitelist_library_types:
   - "movie"
   - "show"

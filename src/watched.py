@@ -15,6 +15,15 @@ from pydantic import BaseModel, Field
 from src.functions import get_env_value, normalize_name, to_aware_utc
 from src.settings import AppSettings
 
+# Single-source watched-state thresholds / tolerances (milliseconds unless noted).
+WATCHED_TIME_THRESHOLD_MS = 60_000
+UNWATCHED_POSITION_TOLERANCE_TICKS = 100_000_000
+PARTIAL_MATCH_TOLERANCE_TICKS = 10_000
+
+# Current watched-state schema version. Bump only alongside a matching migration
+# in initialize_watched_state_db so existing databases evolve idempotently.
+SCHEMA_VERSION = 1
+
 
 class Ord(IntEnum):
     A_BETTER = -1
@@ -262,7 +271,8 @@ def initialize_watched_state_db(
                 viewed_date TEXT NOT NULL,
                 manual_unwatched_at TEXT,
                 observed_at TEXT NOT NULL DEFAULT '',
-                state_changed_at TEXT
+                state_changed_at TEXT,
+                source_server TEXT
             )
             """
         )
@@ -278,6 +288,9 @@ def initialize_watched_state_db(
             connection.execute(
                 "ALTER TABLE media_state ADD COLUMN state_changed_at TEXT"
             )
+        if "source_server" not in columns:
+            connection.execute("ALTER TABLE media_state ADD COLUMN source_server TEXT")
+
         connection.execute(
             """
             CREATE TABLE IF NOT EXISTS pending_sync (
@@ -298,6 +311,24 @@ def initialize_watched_state_db(
             )
             """
         )
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS schema_version (
+                version INTEGER PRIMARY KEY
+            )
+            """
+        )
+        current = connection.execute(
+            "SELECT version FROM schema_version ORDER BY version DESC LIMIT 1"
+        ).fetchone()
+        current_version = current[0] if current is not None else 0
+        if current_version < SCHEMA_VERSION:
+            # Migration 0 -> 1: the source_server column is added above. Future
+            # per-version migrations branch from here, each guarded by version.
+            connection.execute(
+                "INSERT OR REPLACE INTO schema_version (version) VALUES (?)",
+                (SCHEMA_VERSION,),
+            )
 
         migrated = connection.execute(
             "SELECT 1 FROM metadata WHERE key = 'json_migrated'"
@@ -347,16 +378,24 @@ def initialize_watched_state_db(
 def was_previously_watched(
     item: MediaItem,
     env: dict[str, Any],
+    source_server: str | None = None,
 ) -> bool:
-    state_index = env.get("_watched_state_index")
+    # Resolve the per-server index first so reads never resolve against the
+    # server that happened to run last (the old STATE_ENV single-global bug).
+    if source_server is None:
+        source_server = str(env.get("_watched_state_source", "")) or None
+    state_indexes = env.get("_watched_state_indexes")
+    state_index = (
+        state_indexes.get(source_server)
+        if isinstance(state_indexes, dict) and source_server
+        else env.get("_watched_state_index")
+    )
     if isinstance(state_index, dict):
-        row = _find_indexed(
-            item, state_index, str(env.get("_watched_state_source", ""))
-        )
+        row = _find_indexed(item, state_index, source_server)
         if (
             row is None
             and not item.status.completed
-            and item.status.time <= 60_000
+            and item.status.time <= WATCHED_TIME_THRESHOLD_MS
         ):
             row = _find_any_indexed(item, state_index)
         return row is not None
@@ -365,7 +404,7 @@ def was_previously_watched(
     with sqlite3.connect(db_path) as connection:
         row = connection.execute(
             "SELECT completed FROM media_state WHERE state_key = ?",
-            (mediaitem_state_key(item, str(env.get("_watched_state_source", ""))),),
+            (mediaitem_state_key(item, source_server),),
         ).fetchone()
     return row is not None
 
@@ -412,40 +451,111 @@ def _identity_values(item: MediaItem) -> tuple[tuple[str, ...], str | None, str 
     )
 
 
+def _quarantine_state_row(
+    index: dict[str, Any] | None,
+    state_key: str,
+    reason: str,
+) -> None:
+    """Log and isolate a corrupt state row instead of silently dropping it."""
+    logger.warning(
+        "Quarantining corrupt watched-state row {key}: {reason}",
+        key=state_key,
+        reason=reason,
+    )
+    if index is not None:
+        index.setdefault("quarantined", set()).add(str(state_key))
+
+
+def _index_loaded_row(
+    index: dict[str, Any],
+    row: tuple,
+    source_server: str | None,
+    is_current_source: bool,
+) -> None:
+    """Index one loaded state row, logging and quarantining corrupt keys."""
+    try:
+        identity = json.loads(row[0])
+    except (TypeError, json.JSONDecodeError) as error:
+        _quarantine_state_row(index, str(row[0]), str(error))
+        return
+    normalized = (row, identity)
+    state_key_name = "by_state_key" if is_current_source else "by_any_state_key"
+    location_name = "by_location" if is_current_source else "by_any_location"
+    index[state_key_name].setdefault(row[0], normalized)
+    for location in identity.get("locations", []):
+        index[location_name].setdefault(location, normalized)
+    for field, index_name in (
+        ("imdb_id", "by_imdb_id"),
+        ("tvdb_id", "by_tvdb_id"),
+        ("tmdb_id", "by_tmdb_id"),
+        ("title", "by_title"),
+    ):
+        value = _identity_field(identity, field)
+        if value:
+            index[index_name if is_current_source else f"by_any_{field}"].setdefault(
+                value, normalized
+            )
+
+
 def load_state_index(
     env: dict[str, Any],
     source_server: str | None,
 ) -> dict[str, Any]:
-    """Load and normalize all state used during one server snapshot."""
+    """Load and normalize all state used during one server snapshot.
+
+    Rows are partitioned by ``source_server = ?`` so one server's state never
+    matches another server's queries. Source-less (legacy) rows are a
+    separate migration namespace: when a concrete server is loaded they are
+    indexed under ``by_any_*`` only, never as universal matches for that
+    server.
+    """
     db_path = initialize_watched_state_db(env)
     with sqlite3.connect(db_path) as connection:
-        rows = connection.execute(
-            """
-            SELECT state_key, completed, resume_ms, state_changed_at,
-                   manual_unwatched_at
-            FROM media_state
-            WHERE state_key LIKE ?
-            """,
-            (f'%"source_server": "{source_server or ""}"%',),
-        ).fetchall()
-        rows += connection.execute(
-            """
-            SELECT state_key, completed, resume_ms, state_changed_at,
-                   manual_unwatched_at
-            FROM media_state
-            WHERE state_key NOT LIKE '%"source_server":%'
-            """
-        ).fetchall()
-        rows += connection.execute(
-            """
-            SELECT state_key, completed, resume_ms, state_changed_at,
-                   manual_unwatched_at
-            FROM media_state
-            WHERE state_key LIKE '%"source_server":%'
-              AND state_key NOT LIKE ?
-            """,
-            (f'%"source_server": "{source_server or ""}"%',),
-        ).fetchall()
+        if source_server is None:
+            current_rows = connection.execute(
+                """
+                SELECT state_key, completed, resume_ms, state_changed_at,
+                       manual_unwatched_at
+                FROM media_state
+                WHERE source_server IS NULL
+                """
+            ).fetchall()
+            source_less_rows: list[tuple] = []
+            other_rows = connection.execute(
+                """
+                SELECT state_key, completed, resume_ms, state_changed_at,
+                       manual_unwatched_at
+                FROM media_state
+                WHERE source_server IS NOT NULL
+                """
+            ).fetchall()
+        else:
+            current_rows = connection.execute(
+                """
+                SELECT state_key, completed, resume_ms, state_changed_at,
+                       manual_unwatched_at
+                FROM media_state
+                WHERE source_server = ?
+                """,
+                (source_server,),
+            ).fetchall()
+            source_less_rows = connection.execute(
+                """
+                SELECT state_key, completed, resume_ms, state_changed_at,
+                       manual_unwatched_at
+                FROM media_state
+                WHERE source_server IS NULL
+                """
+            ).fetchall()
+            other_rows = connection.execute(
+                """
+                SELECT state_key, completed, resume_ms, state_changed_at,
+                       manual_unwatched_at
+                FROM media_state
+                WHERE source_server IS NOT NULL AND source_server != ?
+                """,
+                (source_server,),
+            ).fetchall()
         pending_ttl_hours = float(
             get_env_value(env, "WATCHED_STATE_PENDING_TTL_HOURS", "24") or 24
         )
@@ -475,39 +585,19 @@ def load_state_index(
         "by_any_tmdb_id": {},
         "by_any_title": {},
         "pending": {},
+        "quarantined": set(),
     }
-    source_rows = rows[:]
-    for row in source_rows:
-        try:
-            identity = json.loads(row[0])
-        except json.JSONDecodeError:
-            continue
-        normalized = (row, identity)
-        is_current_source = (
-            f'"source_server": "{source_server or ""}"' in row[0]
-            or '"source_server":' not in row[0]
-        )
-        state_key_name = "by_state_key" if is_current_source else "by_any_state_key"
-        location_name = "by_location" if is_current_source else "by_any_location"
-        index[state_key_name].setdefault(row[0], normalized)
-        for location in identity.get("locations", []):
-            index[location_name].setdefault(location, normalized)
-        for field, index_name in (
-            ("imdb_id", "by_imdb_id"),
-            ("tvdb_id", "by_tvdb_id"),
-            ("tmdb_id", "by_tmdb_id"),
-            ("title", "by_title"),
-        ):
-            value = _identity_field(identity, field)
-            if value:
-                index[
-                    index_name if is_current_source else f"by_any_{field}"
-                ].setdefault(value, normalized)
-
+    for row in current_rows:
+        _index_loaded_row(index, row, source_server, is_current_source=True)
+    for row in source_less_rows:
+        _index_loaded_row(index, row, source_server, is_current_source=False)
+    for row in other_rows:
+        _index_loaded_row(index, row, source_server, is_current_source=False)
     for row in pending_rows:
         try:
             identity = json.loads(row[0])
-        except json.JSONDecodeError:
+        except (TypeError, json.JSONDecodeError) as error:
+            _quarantine_state_row(index, str(row[0]), str(error))
             continue
         normalized = (row, identity)
         for location in identity.get("locations", []):
@@ -543,15 +633,29 @@ def _find_indexed(
     return None
 
 
+def _stored_source_server(state_key: str) -> str | None:
+    """Return the source_server recorded in a state key, or None for legacy rows."""
+    try:
+        return json.loads(state_key).get("source_server")
+    except (TypeError, json.JSONDecodeError):
+        return None
+
+
 def _find_any_indexed(
     item: MediaItem,
     index: dict[str, Any],
 ) -> tuple | None:
+    """Match an item against any server's state, skipping legacy source-less rows.
+
+    Source-less (legacy) rows are a separate migration namespace and must never
+    act as universal matches for a concrete server, so rows that carry no
+    source_server are skipped here.
+    """
     locations, imdb_id, tvdb_id, tmdb_id, title = _identity_values(item)
     for location in locations:
         if location in index["by_any_location"]:
             row = index["by_any_location"][location][0]
-            if bool(row[1]):
+            if bool(row[1]) and _stored_source_server(row[0]) is not None:
                 return row
     for field, value in (
         ("imdb_id", imdb_id),
@@ -561,7 +665,7 @@ def _find_any_indexed(
     ):
         if value and value in index[f"by_any_{field}"]:
             row = index[f"by_any_{field}"][value][0]
-            if bool(row[1]):
+            if bool(row[1]) and _stored_source_server(row[0]) is not None:
                 return row
     return None
 
@@ -573,7 +677,8 @@ def _index_state_row(
     """Add the latest persisted state row to the in-memory lookup index."""
     try:
         identity = json.loads(row[0])
-    except (TypeError, json.JSONDecodeError):
+    except (TypeError, json.JSONDecodeError) as error:
+        _quarantine_state_row(state_index, str(row[0]), str(error))
         return
 
     normalized = (row, identity)
@@ -603,30 +708,33 @@ def _find_state_row(
         if exact is not None:
             return exact[0]
 
-    rows = connection.execute(
-        """
-        SELECT state_key, completed, resume_ms, state_changed_at,
-               manual_unwatched_at
-        FROM media_state
-        WHERE state_key LIKE ?
-        """,
-        (f'%"source_server": "{source_server or ""}"%',),
-    ).fetchall()
-    rows += connection.execute(
-        """
-        SELECT state_key, completed, resume_ms, state_changed_at,
-               manual_unwatched_at
-        FROM media_state
-        WHERE state_key NOT LIKE '%"source_server":%'
-        """
-    ).fetchall()
+    if source_server is None:
+        rows = connection.execute(
+            """
+            SELECT state_key, completed, resume_ms, state_changed_at,
+                   manual_unwatched_at
+            FROM media_state
+            WHERE source_server IS NULL
+            """
+        ).fetchall()
+    else:
+        rows = connection.execute(
+            """
+            SELECT state_key, completed, resume_ms, state_changed_at,
+                   manual_unwatched_at
+            FROM media_state
+            WHERE source_server = ?
+            """,
+            (source_server,),
+        ).fetchall()
     for row in rows:
         try:
             identity = json.loads(row[0])
-        except (TypeError, json.JSONDecodeError):
+        except (TypeError, json.JSONDecodeError) as error:
+            _quarantine_state_row(None, str(row[0]), str(error))
             continue
         stored_source = identity.get("source_server")
-        if stored_source not in (None, source_server):
+        if stored_source != source_server:
             continue
         if _identities_match(item, identity):
             return row
@@ -689,14 +797,14 @@ def _apply_manual_unwatched_item_state_db(
     pending_matches = bool(
         pending
         and bool(pending[0]) == item.status.completed
-        and abs(pending[1] - item.status.time) <= 10_000
+        and abs(pending[1] - item.status.time) <= PARTIAL_MATCH_TOLERANCE_TICKS
     )
 
     if (
         previous
         and previous[4]
         and not item.status.completed
-        and item.status.time <= 10_000
+        and item.status.time <= PARTIAL_MATCH_TOLERANCE_TICKS
         and not pending_matches
     ):
         # Re-affirming an already-established manual-unwatched state. Preserve
@@ -713,7 +821,7 @@ def _apply_manual_unwatched_item_state_db(
         previous
         and bool(previous[1])
         and not item.status.completed
-        and item.status.time <= 10_000
+        and item.status.time <= PARTIAL_MATCH_TOLERANCE_TICKS
         and not pending_matches
     ):
         item.status.viewed_date = now
@@ -739,7 +847,7 @@ def _apply_manual_unwatched_item_state_db(
         else (
             now.isoformat()
             if bool(previous[1]) != item.status.completed
-            or abs(previous[2] - item.status.time) > 10_000
+            or abs(previous[2] - item.status.time) > PARTIAL_MATCH_TOLERANCE_TICKS
             else previous[3]
         )
     )
@@ -750,15 +858,16 @@ def _apply_manual_unwatched_item_state_db(
         """
         INSERT INTO media_state
         (state_key, completed, resume_ms, viewed_date, manual_unwatched_at,
-         observed_at, state_changed_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
+         observed_at, state_changed_at, source_server)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(state_key) DO UPDATE SET
             completed = excluded.completed,
             resume_ms = excluded.resume_ms,
             viewed_date = excluded.viewed_date,
             manual_unwatched_at = excluded.manual_unwatched_at,
             observed_at = excluded.observed_at,
-            state_changed_at = excluded.state_changed_at
+            state_changed_at = excluded.state_changed_at,
+            source_server = excluded.source_server
         """,
         (
             state_key,
@@ -768,6 +877,7 @@ def _apply_manual_unwatched_item_state_db(
             manual_unwatched_at,
             now.isoformat(),
             state_changed_at,
+            source_server,
         ),
     )
     if state_index is not None:
@@ -798,6 +908,7 @@ def record_pending_sync(
     item: MediaItem,
     destination_server: str,
     destination_item: MediaItem | None = None,
+    state_index: dict[str, Any] | None = None,
 ) -> None:
     """Record a state written by this process for destination confirmation."""
     env["_watched_state_dirty"] = True
@@ -822,12 +933,13 @@ def record_pending_sync(
     destination_state_key = mediaitem_state_key(
         destination_item or item, destination_server
     )
-    indexes = env.get("_watched_state_indexes")
-    destination_index = (
-        indexes.get(destination_server)
-        if isinstance(indexes, dict)
-        else env.get("_watched_state_index")
-    )
+    if state_index is None:
+        indexes = env.get("_watched_state_indexes")
+        state_index = (
+            indexes.get(destination_server)
+            if isinstance(indexes, dict)
+            else env.get("_watched_state_index")
+        )
     manual_unwatched_at = (
         item.status.manual_unwatched_at.isoformat()
         if item.status.manually_unwatched and item.status.manual_unwatched_at
@@ -841,7 +953,7 @@ def record_pending_sync(
             connection,
             destination_item or item,
             destination_server,
-            destination_index if isinstance(destination_index, dict) else None,
+            state_index if isinstance(state_index, dict) else None,
         )
         if existing:
             destination_state_key = existing[0]
@@ -868,15 +980,16 @@ def record_pending_sync(
             """
             INSERT INTO media_state
             (state_key, completed, resume_ms, viewed_date, manual_unwatched_at,
-             observed_at, state_changed_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+             observed_at, state_changed_at, source_server)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(state_key) DO UPDATE SET
                 completed = excluded.completed,
                 resume_ms = excluded.resume_ms,
                 viewed_date = excluded.viewed_date,
                 manual_unwatched_at = excluded.manual_unwatched_at,
                 observed_at = excluded.observed_at,
-                state_changed_at = excluded.state_changed_at
+                state_changed_at = excluded.state_changed_at,
+                source_server = excluded.source_server
             """,
             (
                 destination_state_key,
@@ -886,23 +999,20 @@ def record_pending_sync(
                 manual_unwatched_at,
                 now_iso,
                 now_iso,
+                destination_server,
             ),
         )
-    state_indexes = env.get("_watched_state_indexes")
-    state_index = (
-        state_indexes.get(destination_server)
-        if isinstance(state_indexes, dict)
-        else env.get("_watched_state_index")
-    )
-    if isinstance(state_index, dict):
-        normalized = ((identity_key, expected[1], expected[2]), json.loads(identity_key))
-        identity = normalized[1]
-        for location in identity.get("locations", []):
-            state_index["pending"][("location", location)] = normalized
-        for field in ("imdb_id", "tvdb_id", "tmdb_id", "title"):
-            value = _identity_field(identity, field)
-            if value:
-                state_index["pending"][(field, value)] = normalized
+        # Update DB and the in-memory index on the same connection so the
+        # snapshot and the store cannot diverge (no per-item N+1 connects).
+        if isinstance(state_index, dict):
+            normalized = ((identity_key, expected[1], expected[2]), json.loads(identity_key))
+            identity = normalized[1]
+            for location in identity.get("locations", []):
+                state_index["pending"][("location", location)] = normalized
+            for field in ("imdb_id", "tvdb_id", "tmdb_id", "title"):
+                value = _identity_field(identity, field)
+                if value:
+                    state_index["pending"][(field, value)] = normalized
 
 
 def apply_manual_unwatched_state(
@@ -911,7 +1021,12 @@ def apply_manual_unwatched_state(
     source_server: str | None = None,
 ) -> dict[str, UserData]:
     db_path = initialize_watched_state_db(env)
-    state_index = env.get("_watched_state_index")
+    state_indexes = env.get("_watched_state_indexes")
+    state_index = (
+        state_indexes.get(source_server)
+        if isinstance(state_indexes, dict) and source_server
+        else env.get("_watched_state_index")
+    )
     if not isinstance(state_index, dict):
         state_index = load_state_index(env, source_server)
 
@@ -1007,8 +1122,25 @@ def compare_media_items(
         )
         return Ord.TIE
 
-    # If both have viewed dates, compare them. If they are close enough, consider it a tie.
-    if media1_viewed_date and media2_viewed_date:
+    # Playback recency is only meaningful when both items have genuine playback
+    # evidence. A never-played item can carry a synthetic ``viewed_date`` of
+    # "now" (see Plex.get_mediaitem), which would otherwise beat real older
+    # partial progress in a cross-server merge. Skip recency for those items
+    # and let the resume-time comparison below decide.
+    has_real_playback_1 = (
+        media1.status.completed or media1.status.time >= WATCHED_TIME_THRESHOLD_MS
+    )
+    has_real_playback_2 = (
+        media2.status.completed or media2.status.time >= WATCHED_TIME_THRESHOLD_MS
+    )
+    # If both have viewed dates backed by real playback, compare them. If they
+    # are close enough, consider it a tie.
+    if (
+        media1_viewed_date
+        and media2_viewed_date
+        and has_real_playback_1
+        and has_real_playback_2
+    ):
         # Define threshold time as 25% above the average time plus sleep duration to account for minor discrepancies in viewing times.
         threshold_time = (average_time * 1.25) + float(settings.sleep_duration)
         # If not within threshold_time of each other, choose the more recent one as better.
@@ -1060,6 +1192,15 @@ def merge_mediaitem_data(
     """
 
     ord_ = compare_media_items(media1, media2, settings, average_time)
+    if ord_ == Ord.TIE:
+        # Recency tie-break: on an explicit tie, the more recently changed
+        # state wins. Only consult persisted state_changed_at so first-seen
+        # ordering is preserved whenever either side lacks a transition
+        # timestamp (e.g. legacy or freshly observed state).
+        m1_changed = media1.status.state_changed_at
+        m2_changed = media2.status.state_changed_at
+        if m1_changed is not None and m2_changed is not None and m2_changed > m1_changed:
+            return media2
     return media1 if ord_ in (Ord.A_BETTER, Ord.TIE) else media2
 
 

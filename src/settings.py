@@ -226,7 +226,10 @@ def _patch_legacy_plex_token(data: dict[str, Any], tokens: list[str]) -> None:
     if len(plex_servers) != 1:
         raise ValueError(
             "legacy PLEX_TOKEN without PLEX_BASEURL requires exactly one "
-            f"configured Plex server; found {len(plex_servers)}"
+            f"configured Plex server in config.yaml; found "
+            f"{len(plex_servers)}. Add a Plex server entry (baseurl plus "
+            "token or account credentials) to your YAML config so the token "
+            "has a target server, or set PLEX_BASEURL alongside PLEX_TOKEN."
         )
 
     entry = plex_servers[0]
@@ -717,6 +720,14 @@ class AppSettings(BaseModel, extra="forbid", hide_input_in_errors=True):
     request_timeout: int = 300
     max_threads: Annotated[int, Field(ge=1, le=128)] = 1
     generate_guids: bool = True
+    plex_library_page_size: int | None = Field(
+        default=None,
+        description="Page size for iterating Plex library sections; unset fetches every item."
+    )
+    plex_library_max_items: int | None = Field(
+        default=None,
+        description="Maximum items fetched per library section; unset means no cap."
+    )
     generate_locations: bool = True
 
     # --- filtering ----------------------------------------------------------

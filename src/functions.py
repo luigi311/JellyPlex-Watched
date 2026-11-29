@@ -110,7 +110,7 @@ def get_env_value(env, key: str, default: Any = None):
 
 def normalize_name(value: str) -> str:
     """Normalize case-insensitive user, library, and type names."""
-    return value.casefold()
+    return value.strip().casefold()
 
 
 def future_thread_executor(
@@ -118,6 +118,7 @@ def future_thread_executor(
     threads: int | None = None,
     override_threads: bool = False,
     max_threads: int | None = None,
+    task_timeout: float | None = None,
 ) -> list[Any]:
     results: list[Any] = []
 
@@ -145,7 +146,16 @@ def future_thread_executor(
             futures_list.append(executor.submit(*arg))
 
         for out in futures_list:
-            results.append(out.result())
+            try:
+                # Per-call timeout: a hanging task is cancelled so it cannot
+                # stall the rest of the batch indefinitely.
+                results.append(out.result(timeout=task_timeout))
+            except TimeoutError:
+                out.cancel()
+                logger.error(
+                    f"Task timed out after {task_timeout}s; cancelled and skipped"
+                )
+                results.append(None)
 
     return results
 

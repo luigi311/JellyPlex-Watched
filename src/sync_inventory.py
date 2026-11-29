@@ -345,6 +345,10 @@ def fetch_watched_inventory(
         state_indexes = STATE_ENV.setdefault("_watched_state_indexes", {})
         state_index = load_state_index(STATE_ENV, _state_source_name(server))
         state_indexes[_state_source_name(server)] = state_index
+        # Keep the single-source globals current for this server's iteration so
+        # P2-owned adapters (jellyfin_emby) that still read env["_watched_state_*"]
+        # resolve against the right server. plex.py passes source_server explicitly
+        # and does not depend on these globals.
         STATE_ENV["_watched_state_source"] = _state_source_name(server)
         STATE_ENV["_watched_state_index"] = state_index
         for entry in entries:
@@ -422,8 +426,6 @@ def fetch_watched_inventory(
                     }
                 }
             )
-        STATE_ENV["_watched_state_source"] = _state_source_name(server)
-        STATE_ENV["_watched_state_index"] = state_index
         servers_watched[server] = apply_manual_unwatched_state(
             watched, STATE_ENV, _state_source_name(server)
         )
