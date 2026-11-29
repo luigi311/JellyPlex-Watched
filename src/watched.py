@@ -1122,8 +1122,25 @@ def compare_media_items(
         )
         return Ord.TIE
 
-    # If both have viewed dates, compare them. If they are close enough, consider it a tie.
-    if media1_viewed_date and media2_viewed_date:
+    # Playback recency is only meaningful when both items have genuine playback
+    # evidence. A never-played item can carry a synthetic ``viewed_date`` of
+    # "now" (see Plex.get_mediaitem), which would otherwise beat real older
+    # partial progress in a cross-server merge. Skip recency for those items
+    # and let the resume-time comparison below decide.
+    has_real_playback_1 = (
+        media1.status.completed or media1.status.time >= WATCHED_TIME_THRESHOLD_MS
+    )
+    has_real_playback_2 = (
+        media2.status.completed or media2.status.time >= WATCHED_TIME_THRESHOLD_MS
+    )
+    # If both have viewed dates backed by real playback, compare them. If they
+    # are close enough, consider it a tie.
+    if (
+        media1_viewed_date
+        and media2_viewed_date
+        and has_real_playback_1
+        and has_real_playback_2
+    ):
         # Define threshold time as 25% above the average time plus sleep duration to account for minor discrepancies in viewing times.
         threshold_time = (average_time * 1.25) + float(settings.sleep_duration)
         # If not within threshold_time of each other, choose the more recent one as better.

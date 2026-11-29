@@ -3,12 +3,7 @@ from __future__ import annotations
 from conftest import settings_override
 
 from src.functions import normalize_name
-from src.watched import (
-    MediaIdentifiers,
-    MediaItem,
-    WatchedStatus,
-    _lookup_named,
-)
+from src.watched import _lookup_named
 
 
 def test_normalize_name_strips_whitespace_before_casefold() -> None:
