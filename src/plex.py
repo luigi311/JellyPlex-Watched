@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from math import floor
+from typing import Any
 
 import requests
 from loguru import logger
@@ -143,6 +144,45 @@ def get_mediaitem(
             completed=actually_completed, time=item.viewOffset, viewed_date=viewed_date
         ),
     )
+
+
+def _search_library_items(
+    section: Any,
+    settings: AppSettings,
+) -> list[Any]:
+    """Fetch every item from one Plex library section.
+
+    With ``plex_library_page_size`` unset this performs one unbounded
+    ``section.search()`` call (the pre-existing behavior: every item is loaded so
+    complete -> partial transitions and catalogs are never silently truncated).
+    When set, results are walked page-by-page via ``container_start``/``container_size``
+    and an optional ``plex_library_max_items`` cap truncates the result with a log
+    warning so runaway libraries cannot consume unbounded memory.
+    """
+    page_size = settings.plex_library_page_size
+    max_items = settings.plex_library_max_items
+    if page_size is None and max_items is None:
+        return section.search()
+    page_size = page_size or 1000
+
+    collected: list[Any] = []
+    start = 0
+    while True:
+        page = section.search(container_start=start, container_size=page_size)
+        if not page:
+            break
+        collected.extend(page)
+        if max_items is not None and len(collected) >= max_items:
+            logger.warning(
+                "Plex: library scan truncated at %d items by plex_library_max_items; "
+                "results beyond the cap were not examined.",
+                max_items,
+            )
+            break
+        if len(page) < page_size:
+            break
+        start += page_size
+    return collected[:max_items] if max_items is not None else collected
 
 
 # class plex accept base url and token and username and password but default with none
@@ -322,7 +362,7 @@ class Plex:
             library_videos = user_plex.library.section(library.title)
 
             if library.type == "movie":
-                videos = library_videos.search()
+                videos = _search_library_items(library_videos, self.app_settings)
                 progress = ProgressLogger(
                     self.server_settings.name,
                     f"Building watched list for {library.title} movies",
@@ -354,7 +394,7 @@ class Plex:
                 # Keep track of processed shows to reduce duplicate shows
                 shows = []
                 processed_show_keys = set()
-                for show in library_videos.search():
+                for show in _search_library_items(library_videos, self.app_settings):
                     if show.key in processed_show_keys:
                         continue
                     processed_show_keys.add(show.key)
@@ -448,7 +488,7 @@ class Plex:
             library = user_plex.library.section(library_name)
             catalog = LibraryData(title=library_name)
             if library.type == "movie":
-                movies = library.search()
+                movies = _search_library_items(library, self.app_settings)
                 progress = ProgressLogger(
                     self.server_settings.name,
                     f"Building media catalog for {library_name} movies",
@@ -466,7 +506,7 @@ class Plex:
                     )
                     progress.update(index)
             elif library.type == "show":
-                shows = library.search()
+                shows = _search_library_items(library, self.app_settings)
                 progress = ProgressLogger(
                     self.server_settings.name,
                     f"Building media catalog for {library_name} shows",
@@ -863,7 +903,7 @@ class Plex:
         if library_data.movies:
             # Search for Plex movies that are currently marked as unwatched.
             try:
-                plex_movies = library_section.search()
+                plex_movies = _search_library_items(library_section, self.app_settings)
             except Exception as error:  # noqa: BLE001
                 logger.error(
                     f"Plex: Failed to find movies for {user.title} in {library_name}, Error: {_error_reason(error)}"
@@ -1067,7 +1107,7 @@ class Plex:
         if library_data.series:
             # For each Plex show in the library section:
             try:
-                plex_shows = library_section.search()
+                plex_shows = _search_library_items(library_section, self.app_settings)
             except Exception as error:  # noqa: BLE001
                 logger.error(
                     f"Plex: Failed to find shows for {user.title} in {library_name}, Error: {_error_reason(error)}"

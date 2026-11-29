@@ -720,6 +720,14 @@ class AppSettings(BaseModel, extra="forbid", hide_input_in_errors=True):
     request_timeout: int = 300
     max_threads: Annotated[int, Field(ge=1, le=128)] = 1
     generate_guids: bool = True
+    plex_library_page_size: int | None = Field(
+        default=None,
+        description="Page size for iterating Plex library sections; unset fetches every item."
+    )
+    plex_library_max_items: int | None = Field(
+        default=None,
+        description="Maximum items fetched per library section; unset means no cap."
+    )
     generate_locations: bool = True
 
     # --- filtering ----------------------------------------------------------
