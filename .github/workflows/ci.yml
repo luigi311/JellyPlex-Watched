@@ -156,6 +156,7 @@ jobs:
     env:
       DEFAULT_VARIANT: alpine
       IMAGE: jellyplex-watched:smoke-${{ matrix.variant }}
+      DOCKER_USERNAME: ${{ secrets.DOCKER_USERNAME }}
     strategy:
       fail-fast: false
       matrix:
@@ -308,7 +309,7 @@ jobs:
         run: uv run test/docker_smoke.py --image "$IMAGE"
 
       - name: Login to DockerHub
-        if: "${{ secrets.DOCKER_USERNAME != '' }}"
+        if: "${{ env.DOCKER_USERNAME != '' }}"
         id: docker_login
         env:
           DOCKER_USERNAME: ${{ secrets.DOCKER_USERNAME }}
