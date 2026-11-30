@@ -1,6 +1,6 @@
 # JellyPlex-Watched
 
-[![Codacy Badge](https://app.codacy.com/project/badge/Grade/26b47c5db63942f28f02f207f692dc85)](https://www.codacy.com/gh/luigi311/JellyPlex-Watched/dashboard?utm_source=github.com&utm_medium=referral&utm_content=luigi311/JellyPlex-Watched&utm_campaign=Badge_Grade)
+[![CI](https://github.com/fkurevija/JellyPlex-Watched/actions/workflows/ci.yml/badge.svg)](https://github.com/fkurevija/JellyPlex-Watched/actions/workflows/ci.yml)
 
 The test suite covers 538 cases and is enforced on every CI build with a coverage gate (`--cov-fail-under=75`).
 
