@@ -20,6 +20,7 @@ from src.watched import (
     WatchedStatus,
     initialize_watched_state_db,
     mediaitem_state_key,
+    restore_watched_state_from_backup,
     was_previously_watched,
 )
 
@@ -77,8 +78,8 @@ def test_backup_and_restore_recovers_watched_state(
         connection.execute("DELETE FROM media_state")
     assert was_previously_watched(item, _env(db_path)) is False
 
-    # Restore from backup; watched state must be recoverable.
-    shutil.copy2(backup_path, db_path)
+    # Restore through the explicit recovery entrypoint.
+    restore_watched_state_from_backup(_env(db_path), backup_path)
 
     assert was_previously_watched(item, _env(db_path)) is True
 
@@ -117,7 +118,32 @@ def test_restore_after_partial_schema_loss_recovers_tables(
         ).fetchall()
     assert count == []
 
-    # Restore from backup; schema and data must both be recoverable.
-    shutil.copy2(backup_path, db_path)
+    # Restore through the explicit recovery entrypoint.
+    restore_watched_state_from_backup(_env(db_path), backup_path)
+
+    assert was_previously_watched(item, _env(db_path)) is True
+
+
+
+def test_restore_rejects_unverified_backup_without_touching_live_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A corrupt backup must be refused before the live store is replaced."""
+    monkeypatch.delenv("WATCHED_STATE_DB", raising=False)
+
+    db_path = str(tmp_path / ".jellyplex-watched-state.db")
+    backup_path = str(tmp_path / "watched-state-backup.db")
+    item = _item()
+    state_key = mediaitem_state_key(item, None)
+
+    initialize_watched_state_db(_env(db_path))
+    with sqlite3.connect(db_path) as connection:
+        _insert_completed_row(connection, state_key)
+    shutil.copy2(db_path, backup_path)
+    with open(backup_path, "wb") as handle:
+        handle.write(b"not a sqlite database")
+
+    with pytest.raises(ValueError, match="unverified backup"):
+        restore_watched_state_from_backup(_env(db_path), backup_path)
 
     assert was_previously_watched(item, _env(db_path)) is True

@@ -20,6 +20,7 @@ from src.watched import (
     MediaItem,
     WatchedStatus,
     initialize_watched_state_db,
+    mediaitem_identity_key,
     mediaitem_state_key,
     was_previously_watched,
 )
@@ -170,3 +171,121 @@ def test_migrated_watched_row_is_detected(
     initialize_watched_state_db(_env(db_path, legacy_path))
 
     assert was_previously_watched(item, _env(db_path)) is True
+
+
+
+def _seed_v2_with_state(
+    db_path: str,
+    rows: list[tuple[str, int, int, str, str | None, str | None, str | None]],
+    pending: list[tuple[str, str, int, int, str]],
+) -> None:
+    """Create a genuine v2 schema and seed it with caller-supplied rows."""
+    with sqlite3.connect(db_path) as connection:
+        connection.executescript(
+            """
+            CREATE TABLE media_state (
+                state_key TEXT PRIMARY KEY,
+                completed INTEGER NOT NULL,
+                resume_ms INTEGER NOT NULL,
+                viewed_date TEXT NOT NULL,
+                manual_unwatched_at TEXT,
+                observed_at TEXT NOT NULL DEFAULT '',
+                state_changed_at TEXT,
+                source_server TEXT
+            );
+            CREATE TABLE pending_sync (
+                state_key TEXT NOT NULL,
+                destination_server TEXT NOT NULL,
+                expected_completed INTEGER NOT NULL,
+                expected_resume_ms INTEGER NOT NULL,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (state_key, destination_server)
+            );
+            CREATE TABLE metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE schema_version (version INTEGER PRIMARY KEY);
+            """
+        )
+        connection.execute("INSERT INTO schema_version (version) VALUES (2)")
+        connection.executemany(
+            """INSERT INTO media_state
+               (state_key, completed, resume_ms, viewed_date,
+                manual_unwatched_at, state_changed_at, source_server)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            rows,
+        )
+        connection.executemany(
+            """INSERT INTO pending_sync
+               (state_key, destination_server, expected_completed,
+                expected_resume_ms, created_at)
+               VALUES (?, ?, ?, ?, ?)""",
+            pending,
+        )
+
+
+def test_pending_sync_matches_server_scoped_media_state_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A v2 pending receipt must classify a v3 server-scoped row as propagated."""
+    monkeypatch.delenv("WATCHED_STATE_DB", raising=False)
+    db_path = str(tmp_path / ".jellyplex-watched-state.db")
+
+    item = _item()
+    # Real keys produced by the application, not hand-written JSON literals.
+    identity_key = mediaitem_identity_key(item)
+    scoped_key = mediaitem_state_key(item, "Plex")
+    assert identity_key != scoped_key
+    viewed_at = datetime(2024, 1, 2, 3, 4, 5, tzinfo=UTC)
+
+    _seed_v2_with_state(
+        db_path,
+        [(scoped_key, 1, 120_000, viewed_at.isoformat(), None, None, "Plex")],
+        [(identity_key, "Plex", 1, 120_000, viewed_at.isoformat())],
+    )
+
+    initialize_watched_state_db(_env(db_path))
+
+    with sqlite3.connect(db_path) as connection:
+        origin, action_at = connection.execute(
+            "SELECT transition_origin, user_action_at FROM media_state WHERE state_key = ?",
+            (scoped_key,),
+        ).fetchone()
+
+    assert origin == "propagated"
+    assert action_at is None
+
+
+def test_migration_compares_mixed_naive_and_aware_timestamps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Raw string order is wrong for mixed offsets; compare as UTC instants."""
+    monkeypatch.delenv("WATCHED_STATE_DB", raising=False)
+    db_path = str(tmp_path / ".jellyplex-watched-state.db")
+
+    item = _item()
+    unwatched_key = mediaitem_state_key(item, "Plex")
+    rewatched_key = mediaitem_state_key(item, "Jellyfin")
+    viewed_at = datetime(2024, 1, 1, tzinfo=UTC).isoformat()
+    # 01:00+02:00 == 23:00Z; the naive 23:30 string sorts BEFORE it lexically.
+    manual_at = "2024-01-02T01:00:00+02:00"
+    changed_at = "2024-01-01T23:30:00"
+    assert changed_at < manual_at  # lexical order says "not a rewatch"
+
+    _seed_v2_with_state(
+        db_path,
+        [
+            (unwatched_key, 0, 0, viewed_at, manual_at, None, "Plex"),
+            (rewatched_key, 0, 0, viewed_at, None, changed_at, "Jellyfin"),
+        ],
+        [],
+    )
+
+    initialize_watched_state_db(_env(db_path))
+
+    with sqlite3.connect(db_path) as connection:
+        origin, action_at = connection.execute(
+            "SELECT transition_origin, user_action_at FROM media_state WHERE state_key = ?",
+            (rewatched_key,),
+        ).fetchone()
+
+    assert origin == "user"
+    assert action_at == changed_at

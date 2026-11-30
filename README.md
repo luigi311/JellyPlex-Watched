@@ -201,6 +201,41 @@ only when no lower-quality version exists.
 defaults to `false` and is documented further in
 `plans/user-action-version-precedence-design.md`.
 
+### Recovering watched state from a backup
+
+Normal sync and migration never delete the watched-state store when a read or
+migration fails. Recovery is a deliberate, explicit operation:
+
+1. Stop the service so no writer is active.
+2. Keep a copy of the current store. Its path is `WATCHED_STATE_DB` (default
+   `.jellyplex-watched-state.db`).
+3. Verify and restore through the entrypoint in `src.watched`:
+
+   ```python
+   from src.watched import restore_watched_state_from_backup, verify_watched_state_backup
+
+   backup = "/path/to/watched-state-backup.db"
+   assert verify_watched_state_backup(backup)
+   restore_watched_state_from_backup(
+       {"WATCHED_STATE_DB": "/path/to/.jellyplex-watched-state.db"}, backup
+   )
+   ```
+
+A backup is accepted only when `PRAGMA quick_check` passes, the four required
+tables and key columns exist, and `schema_version` is within the supported
+range. Restore copies the verified backup into the live store with SQLite's
+online backup API, verifies the result, then upgrades an older schema in
+place. A corrupt or partial backup raises `ValueError` and leaves the live
+store untouched. Restart the service after a successful restore.
+
+### Pinned CI dependency
+
+The external `luigi311/JellyPlex-Watched-CI` checkout in
+`.github/workflows/ci.yml` is pinned to commit
+`85c18b73d31a2d61d9e950b33a937c51d4f2583a` (upstream `main` HEAD, authored
+2026-11-29, message "Update"). Verified with `git ls-remote` on 2026-11-30;
+review the commit before raising the pin.
+
 Plex library scans are intentionally unbounded by default: every item in a
 library is fetched with `section.search()` so cross-server state comparisons
 never silently skip a library. Two optional YAML settings change that for very

@@ -49,6 +49,7 @@ from src.progress import ProgressLogger
 from src.settings import AppSettings, EmbySettings, JellyfinSettings
 from src.watched import (
     STATE_ENV,
+    WATCHED_TIME_THRESHOLD_MS,
     LibraryData,
     MediaIdentifiers,
     MediaItem,
@@ -640,8 +641,8 @@ class JellyfinEmby:
                         if (
                             not (
                                 media.status.completed
-                                or media.status.time > 60_000
-                                or was_previously_watched(media, self.env)
+                                or media.status.time >= WATCHED_TIME_THRESHOLD_MS
+                                or was_previously_watched(media, self.env, self.server_settings.name)
                             )
                         ):
                             media = media.model_copy(
@@ -719,14 +720,14 @@ class JellyfinEmby:
                             )
                         if (
                             episode_item.status.completed
-                            or episode_item.status.time > 60_000
+                            or episode_item.status.time >= WATCHED_TIME_THRESHOLD_MS
                         ):
                             watched_episode_count += 1
                         if (
                             not (
                                 episode_item.status.completed
-                                or episode_item.status.time > 60_000
-                                or was_previously_watched(episode_item, self.env)
+                                or episode_item.status.time >= WATCHED_TIME_THRESHOLD_MS
+                                or was_previously_watched(episode_item, self.env, self.server_settings.name)
                             )
                         ):
                             episode_item = episode_item.model_copy(
@@ -841,8 +842,8 @@ class JellyfinEmby:
                     )
                     if (
                         movie_item.status.completed
-                        or movie_item.status.time > 60000
-                        or was_previously_watched(movie_item, self.env)
+                        or movie_item.status.time >= WATCHED_TIME_THRESHOLD_MS
+                        or was_previously_watched(movie_item, self.env, self.server_settings.name)
                     ):
                         watched.movies.append(movie_item)
                     progress.update(index)
@@ -909,8 +910,8 @@ class JellyfinEmby:
                         )
                         if (
                             episode_item.status.completed
-                            or episode_item.status.time > 60000
-                            or was_previously_watched(episode_item, self.env)
+                            or episode_item.status.time >= WATCHED_TIME_THRESHOLD_MS
+                            or was_previously_watched(episode_item, self.env, self.server_settings.name)
                         ):
                             episode_mediaitem.append(episode_item)
 

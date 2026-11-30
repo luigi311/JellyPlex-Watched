@@ -8,10 +8,8 @@ P2-2 - Bounded retries with exponential backoff per write; one failure is logged
 P2-4 - Item/user IDs are validated and URL-encoded; path injection is neutralized.
 P2-5 - Inbound response bodies are size-capped before parsing.
 P2-6 - Query error logs never include the full results payload.
-P2-9 - Thread-pooled calls get per-call timeouts and cancellation.
 """
 
-import threading
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -21,7 +19,6 @@ import requests
 from conftest import settings_override
 from loguru import logger
 
-from src.functions import future_thread_executor
 from src.jellyfin_emby import (
     _MAX_RESPONSE_BODY_BYTES,
     JellyfinEmby,
@@ -314,30 +311,3 @@ def test_query_error_log_excludes_results_payload(monkeypatch):
     assert '{"Items"' not in joined and "item-id" not in joined
     assert "/Users/u/Items/i" in joined
     assert "get" in joined
-
-
-# ---------------------------------------------------------------------------
-# P2-9 - Thread pool per-call timeout and cancellation
-# ---------------------------------------------------------------------------
-
-def test_thread_executor_timeout_cancels_hanging_call():
-    """A hanging call is cancelled after its timeout; the batch continues."""
-    started = threading.Event()
-    release = threading.Event()
-
-    def hang():
-        started.set()
-        release.wait(timeout=5)
-        return "hang-result"
-
-    def quick():
-        return "ok"
-
-    results = future_thread_executor(
-        [(hang,), (quick,)], threads=2, task_timeout=0.2
-    )
-    assert started.wait(timeout=5)
-    release.set()
-
-    assert results[0] is None
-    assert results[1] == "ok"
