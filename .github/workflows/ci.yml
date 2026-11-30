@@ -79,6 +79,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: luigi311/JellyPlex-Watched-CI
+          ref: 85c18b73d31a2d61d9e950b33a937c51d4f2583a # reviewed pin, 2026-11-30
           path: JellyPlex-Watched-CI
 
       - name: "Start containers"
@@ -188,6 +189,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: luigi311/JellyPlex-Watched-CI
+          ref: 85c18b73d31a2d61d9e950b33a937c51d4f2583a # reviewed pin, 2026-11-30
           path: JellyPlex-Watched-CI
 
       - name: Docker meta
@@ -306,7 +308,7 @@ jobs:
         run: uv run test/docker_smoke.py --image "$IMAGE"
 
       - name: Login to DockerHub
-        if: "${{ env.DOCKER_USERNAME != '' }}"
+        if: "${{ secrets.DOCKER_USERNAME != '' }}"
         id: docker_login
         env:
           DOCKER_USERNAME: ${{ secrets.DOCKER_USERNAME }}

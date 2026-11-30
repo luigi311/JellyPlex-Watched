@@ -2,8 +2,6 @@ import json
 import os
 import re
 import sys
-from collections.abc import Callable
-from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import asdict, is_dataclass
 from datetime import UTC, datetime
 from enum import Enum
@@ -111,53 +109,6 @@ def get_env_value(env, key: str, default: Any = None):
 def normalize_name(value: str) -> str:
     """Normalize case-insensitive user, library, and type names."""
     return value.strip().casefold()
-
-
-def future_thread_executor(
-    args: list[tuple[Callable[..., Any], ...]],
-    threads: int | None = None,
-    override_threads: bool = False,
-    max_threads: int | None = None,
-    task_timeout: float | None = None,
-) -> list[Any]:
-    results: list[Any] = []
-
-    # Determine the number of workers, defaulting to 1 if os.cpu_count() returns None
-    cpu_threads: int = os.cpu_count() or 1  # Default to 1 if os.cpu_count() is None
-    workers: int = min(max_threads, cpu_threads * 2) if max_threads else cpu_threads * 2
-
-    # Adjust workers based on threads parameter and override_threads flag
-    if threads is not None:
-        workers = min(threads, workers)
-    if override_threads:
-        workers = threads if threads is not None else workers
-
-    # If only one worker, run in main thread to avoid overhead
-    if workers == 1:
-        for arg in args:
-            results.append(arg[0](*arg[1:]))
-        return results
-
-    with ThreadPoolExecutor(max_workers=workers) as executor:
-        futures_list: list[Future[Any]] = []
-
-        for arg in args:
-            # * arg unpacks the list into actual arguments
-            futures_list.append(executor.submit(*arg))
-
-        for out in futures_list:
-            try:
-                # Per-call timeout: a hanging task is cancelled so it cannot
-                # stall the rest of the batch indefinitely.
-                results.append(out.result(timeout=task_timeout))
-            except TimeoutError:
-                out.cancel()
-                logger.error(
-                    f"Task timed out after {task_timeout}s; cancelled and skipped"
-                )
-                results.append(None)
-
-    return results
 
 
 _WINDOWS_DRIVE = re.compile(r"^[A-Za-z]:")  # e.g. C: D:

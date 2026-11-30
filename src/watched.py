@@ -256,6 +256,16 @@ def mediaitem_state_key(item: MediaItem, source_server: str | None = None) -> st
     return json.dumps(payload, sort_keys=True)
 
 
+def _parse_state_timestamp(value: object) -> datetime | None:
+    """Parse a persisted timestamp as an aware UTC instant (naive means UTC)."""
+    if not isinstance(value, str):
+        return None
+    try:
+        return to_aware_utc(datetime.fromisoformat(value))
+    except ValueError:
+        return None
+
+
 def watched_state_db_path(env: dict[str, Any] | None) -> str:
     db_path = get_env_value(env, "WATCHED_STATE_DB", ".jellyplex-watched-state.db")
     if not os.path.isabs(db_path):
@@ -378,21 +388,49 @@ def initialize_watched_state_db(
                        user_action_at = manual_unwatched_at
                    WHERE manual_unwatched_at IS NOT NULL"""
             )
-            connection.execute(
-                """UPDATE media_state
-                   SET transition_origin = 'propagated', user_action_at = NULL
-                   WHERE EXISTS (
-                       SELECT 1 FROM pending_sync p
-                       WHERE p.state_key = media_state.state_key
-                         AND p.destination_server = media_state.source_server
-                         AND p.expected_completed = media_state.completed
-                         AND p.expected_resume_ms = media_state.resume_ms
-                   )"""
-            )
+            # pending_sync stores the server-agnostic identity key while
+            # media_state keys carry source_server. Joining the two raw keys
+            # matches no server-scoped rows, so reconcile the identity first.
+            pending_receipts = connection.execute(
+                """SELECT state_key, destination_server, expected_completed,
+                          expected_resume_ms
+                   FROM pending_sync"""
+            ).fetchall()
+            for (
+                receipt_key,
+                destination_server,
+                expected_completed,
+                expected_resume_ms,
+            ) in pending_receipts:
+                candidates = [receipt_key]
+                try:
+                    identity_payload = json.loads(receipt_key)
+                except (TypeError, ValueError):
+                    identity_payload = None
+                if isinstance(identity_payload, dict):
+                    server_payload = dict(identity_payload)
+                    server_payload["source_server"] = destination_server
+                    candidates.append(json.dumps(server_payload, sort_keys=True))
+                for candidate_key in candidates:
+                    connection.execute(
+                        """UPDATE media_state
+                           SET transition_origin = 'propagated',
+                               user_action_at = NULL
+                           WHERE state_key = ?
+                             AND source_server IS ?
+                             AND completed = ?
+                             AND resume_ms = ?""",
+                        (
+                            candidate_key,
+                            destination_server,
+                            expected_completed,
+                            expected_resume_ms,
+                        ),
+                    )
             # A completed/resume change recorded after an explicit unwatch is
             # evidence of a genuine rewatch even in legacy rows. Preserve it as
             # a user action so it can still override the older unwatch.
-            latest_unwatch: dict[tuple[str, ...], str] = {}
+            latest_unwatch: dict[tuple[str, ...], datetime] = {}
             legacy_rows = connection.execute(
                 """SELECT state_key, manual_unwatched_at FROM media_state
                    WHERE manual_unwatched_at IS NOT NULL"""
@@ -412,8 +450,14 @@ def initialize_watched_state_db(
                         str(payload.get("title", "")).casefold(),
                     ),
                 )
-                if identity not in latest_unwatch or manual_at > latest_unwatch[identity]:
-                    latest_unwatch[identity] = manual_at
+                parsed_manual_at = _parse_state_timestamp(manual_at)
+                if parsed_manual_at is None:
+                    continue
+                if (
+                    identity not in latest_unwatch
+                    or parsed_manual_at > latest_unwatch[identity]
+                ):
+                    latest_unwatch[identity] = parsed_manual_at
             changed_rows = connection.execute(
                 """SELECT state_key, state_changed_at, source_server
                    FROM media_state
@@ -436,7 +480,12 @@ def initialize_watched_state_db(
                     ),
                 )
                 manual_at = latest_unwatch.get(identity)
-                if manual_at and changed_at > manual_at:
+                parsed_changed_at = _parse_state_timestamp(changed_at)
+                if (
+                    manual_at is not None
+                    and parsed_changed_at is not None
+                    and parsed_changed_at > manual_at
+                ):
                     connection.execute(
                         """UPDATE media_state
                            SET transition_origin = 'user', user_action_at = ?
@@ -493,6 +542,81 @@ def initialize_watched_state_db(
     return db_path
 
 
+def verify_watched_state_backup(backup_path: str) -> bool:
+    """Return True only for a readable backup of a watched-state database."""
+    if not os.path.isfile(backup_path):
+        return False
+    connection = None
+    try:
+        # Close explicitly: the sqlite3 context manager only commits/rolls
+        # back, and an open handle blocks os.replace on Windows.
+        connection = sqlite3.connect(backup_path)
+        integrity = connection.execute("PRAGMA quick_check").fetchone()
+        if not integrity or integrity[0] != "ok":
+            return False
+        tables = {
+            row[0]
+            for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            )
+        }
+        required = {"media_state", "pending_sync", "metadata", "schema_version"}
+        if not required.issubset(tables):
+            return False
+        columns = {
+            row[1] for row in connection.execute("PRAGMA table_info(media_state)")
+        }
+        if not {"state_key", "completed", "resume_ms", "viewed_date"}.issubset(
+            columns
+        ):
+            return False
+        version = connection.execute(
+            "SELECT version FROM schema_version ORDER BY version DESC LIMIT 1"
+        ).fetchone()
+    except (sqlite3.Error, ValueError, TypeError):
+        return False
+    finally:
+        if connection is not None:
+            connection.close()
+    return version is not None and 1 <= int(version[0]) <= SCHEMA_VERSION
+
+
+def restore_watched_state_from_backup(env: dict[str, Any], backup_path: str) -> str:
+    """Replace the live watched-state DB with a verified backup.
+
+    Recovery is explicit: nothing in normal sync or migration deletes the
+    store on failure. The backup is fully validated before an online SQLite
+    backup copies it into the live store, and the result is verified again.
+    """
+    if not verify_watched_state_backup(backup_path):
+        raise ValueError(f"refusing restore from unverified backup: {backup_path}")
+
+    db_path = watched_state_db_path(env)
+    os.makedirs(os.path.dirname(db_path) or ".", exist_ok=True)
+
+    # SQLite's online backup copies into the live file without requiring an
+    # exclusive file rename, so other readers do not have to be closed first
+    # (a plain os.replace cannot overwrite an open handle on Windows).
+    source = sqlite3.connect(backup_path)
+    destination = None
+    try:
+        destination = sqlite3.connect(db_path)
+        source.backup(destination)
+    except sqlite3.Error as error:
+        raise ValueError(f"failed to restore watched state: {error}") from error
+    finally:
+        if destination is not None:
+            destination.close()
+        source.close()
+
+    if not verify_watched_state_backup(db_path):
+        raise ValueError("restored watched state failed verification")
+
+    # Bring a restored older schema up to the current version in place.
+    initialize_watched_state_db(env)
+    return db_path
+
+
 def was_previously_watched(
     item: MediaItem,
     env: dict[str, Any],
@@ -525,25 +649,6 @@ def was_previously_watched(
             (mediaitem_state_key(item, source_server),),
         ).fetchone()
     return row is not None
-
-
-def load_previously_watched_keys(
-    env: dict[str, Any],
-    source_server: str | None,
-) -> set[str]:
-    """Load completed state keys once for a server snapshot."""
-    db_path = initialize_watched_state_db(env)
-    with sqlite3.connect(db_path) as connection:
-        rows = connection.execute(
-            """
-            SELECT state_key
-            FROM media_state
-            WHERE completed = 1 AND state_key LIKE ?
-            """,
-            (f'%"source_server": "{source_server or ""}"%',),
-        ).fetchall()
-
-    return {row[0] for row in rows}
 
 
 def _title_match_key(title: str | None, scope: str | None) -> tuple[str, str] | None:
