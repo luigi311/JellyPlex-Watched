@@ -25,25 +25,25 @@ All badges must be wrapped in `<p align="center">` tags and placed immediately a
 | Badge | Purpose | Format | Note |
 |-------|---------|--------|------|
 | **CI/Build** | Link to GitHub Actions workflow | Direct GitHub link, no style param | Clickable to workflow page |
-| **Language** | Python/TypeScript/Kotlin | shields.io, `style=flat-square`, language-specific color | See color table below |
-| **License** | Project license | shields.io, `style=flat-square`, color=`blue` | MIT, Unlicense, GPLv3, etc |
-| **Release/Coverage** | Latest release OR test coverage | shields.io, `style=flat-square`, color=`success` (green) | Optional for Python; required for Kotlin if 75%+ coverage gate |
+| **Language** | Python/TypeScript/Kotlin | shields.io, `style=for-the-badge`, language-specific color | See color table below |
+| **License** | Project license | shields.io, `style=for-the-badge`, color=`blue` | MIT, Unlicense, GPLv3, etc |
+| **Release/Coverage** | Latest release OR test coverage | shields.io, `style=for-the-badge`, color=`success` (green) | Optional for Python; required for Kotlin if 75%+ coverage gate |
 
 ### Color Specification
 
 | Language | Hex Color | Style Parameter | Example |
 |----------|-----------|-----------------|---------|
-| Python | `#2D7044` | `style=flat-square&logo=python&logoColor=white` | `![Python](https://img.shields.io/badge/python-3.8+-2D7044?style=flat-square&logo=python&logoColor=white)` |
-| TypeScript | `#3178C6` | `style=flat-square&logo=typescript&logoColor=white` | `![TypeScript](https://img.shields.io/badge/typescript-5.0+-3178C6?style=flat-square&logo=typescript&logoColor=white)` |
-| Kotlin | `#7F52FF` | `style=flat-square&logo=kotlin&logoColor=white` | `![Kotlin](https://img.shields.io/badge/kotlin-2.4+-7F52FF?style=flat-square&logo=kotlin&logoColor=white)` |
-| License | `blue` | `style=flat-square` | `![License](https://img.shields.io/badge/license-MIT-blue?style=flat-square)` |
-| Tests/Coverage | `success` | `style=flat-square&logo=pytest&logoColor=white` | `![Tests](https://img.shields.io/badge/tests-100%25-success?style=flat-square&logo=pytest&logoColor=white)` |
+| Python | `#2D7044` | `style=for-the-badge&logo=python&logoColor=white` | `![Python](https://img.shields.io/badge/python-3.8+-2D7044?style=for-the-badge&logo=python&logoColor=white)` |
+| TypeScript | `#3178C6` | `style=for-the-badge&logo=typescript&logoColor=white` | `![TypeScript](https://img.shields.io/badge/typescript-5.0+-3178C6?style=for-the-badge&logo=typescript&logoColor=white)` |
+| Kotlin | `#7F52FF` | `style=for-the-badge&logo=kotlin&logoColor=white` | `![Kotlin](https://img.shields.io/badge/kotlin-2.4+-7F52FF?style=for-the-badge&logo=kotlin&logoColor=white)` |
+| License | `blue` | `style=for-the-badge` | `![License](https://img.shields.io/badge/license-MIT-blue?style=for-the-badge)` |
+| Tests/Coverage | `success` | `style=for-the-badge&logo=pytest&logoColor=white` | `![Tests](https://img.shields.io/badge/tests-100%25-success?style=for-the-badge&logo=pytest&logoColor=white)` |
 
 ### Optional Accent Badges (For repos with ≥75% test coverage)
 
 ```markdown
-![Tests](https://img.shields.io/badge/tests-538_cases-success?style=flat-square&logo=pytest&logoColor=white)
-![Docker](https://img.shields.io/badge/docker-hub-2496ED?style=flat-square&logo=docker&logoColor=white)
+![Tests](https://img.shields.io/badge/tests-538_cases-success?style=for-the-badge&logo=pytest&logoColor=white)
+![Docker](https://img.shields.io/badge/docker-hub-2496ED?style=for-the-badge&logo=docker&logoColor=white)
 ```
 
 ### Badge Count Requirement
@@ -268,8 +268,8 @@ If your project is **not** AI-generated, this section is optional. If some code/
 Before committing README changes, verify:
 
 - [ ] 4-5 badges present in `<p align="center">` wrapper
-- [ ] All shields.io badges use `style=flat-square`
-- [ ] No `style=for-the-badge` badges remain
+- [ ] All shields.io badges use `style=for-the-badge`
+- [ ] No `style=flat-square` badges remain
 - [ ] CI badge is clickable (GitHub Actions link)
 - [ ] Language badge uses correct hex color (`#2D7044`, `#3178C6`, `#7F52FF`)
 - [ ] License badge exists (color=`blue`)
@@ -305,8 +305,8 @@ grep -E '!\[|!\[' README.md | wc -l
 
 ### Badge Style Uniformity
 ```bash
-grep -c 'style=flat-square' README.md  # Should be ≥4
-grep -c 'style=for-the-badge' README.md  # Should be 0
+grep -c 'style=for-the-badge' README.md  # Should be ≥4
+grep -c 'style=flat-square' README.md  # Should be 0
 ```
 
 ### TOC Completeness
@@ -328,7 +328,7 @@ sed -n '/^## Installation/,/^## /p' README.md | wc -w
 ## 11. Per-Repo Deviations (Exceptions)
 
 ### Blissful (Python)
-- May include `![Docker](https://img.shields.io/badge/docker-hub-2496ED?style=flat-square&logo=docker)` badge (5th badge) due to Docker Compose deployment
+- May include `![Docker](https://img.shields.io/badge/docker-hub-2496ED?style=for-the-badge&logo=docker)` badge (5th badge) due to Docker Compose deployment
 - Has extensive inline screenshots; this is encouraged
 
 ### melodarr (Python/TypeScript)
@@ -341,12 +341,12 @@ sed -n '/^## Installation/,/^## /p' README.md | wc -w
 - May include "Coverage badge" if CI workflow calculates coverage
 
 ### PingRing (Kotlin)
-- Currently uses `style=for-the-badge`; migrate to `style=flat-square`
+- Now uses `style=for-the-badge`; consistent with all repos ✓
 - Has detailed docs/ folder; external documentation is excellent; keep links
 
 ### BioShot (Kotlin)
 - Currently lacks Troubleshooting section; add after Testing section
-- Currently uses mixed badge styles; standardize to `style=flat-square`
+- Currently uses mixed badge styles; standardize to `style=for-the-badge`
 - Installation section is too brief (11 lines); expand to 50-100 words
 
 ### JellyPlex-Watched (Python)
