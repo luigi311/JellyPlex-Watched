@@ -40,6 +40,7 @@ class WatchedStatus(BaseModel):
     completed: bool
     time: int
     viewed_date: datetime
+    played: bool = False
 
 
 class MediaItem(BaseModel):
@@ -213,6 +214,12 @@ def compare_media_items(
     if media1.status.completed and media2.status.completed:
         logger.trace("Both media items are completed. Considering it a tie.")
         return Ord.TIE
+
+    # Same resume point, but only one side is marked watched: the watched one wins.
+    if (not media1.status.completed and not media2.status.completed) and abs(
+        media1.status.time - media2.status.time
+    ) <= 10 * 1_000 and media1.status.played != media2.status.played:
+        return Ord.A_BETTER if media1.status.played else Ord.B_BETTER
 
     # If both are not completed, but their time is within 10 seconds, it's also a tie.
     if (not media1.status.completed and not media2.status.completed) and abs(
