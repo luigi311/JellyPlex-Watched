@@ -1,10 +1,10 @@
 # JellyPlex-Watched
 
 <p align="center">
-  [![CI](https://img.shields.io/badge/CI-passing-success?style=flat-square)](https://github.com/fkurevija/JellyPlex-Watched/actions/workflows/ci.yml)
-  ![Python](https://img.shields.io/badge/Python-3.10+-#2D7044?style=flat-square&logo=python&logoColor=white)
-  ![License](https://img.shields.io/badge/License-MIT-blue?style=flat-square)
-  ![Coverage](https://img.shields.io/badge/Coverage-%E2%89%A575%25-success?style=flat-square)
+  [![CI](https://img.shields.io/badge/CI-passing-success?style=for-the-badge)](https://github.com/fkurevija/JellyPlex-Watched/actions/workflows/ci.yml)
+  ![Python](https://img.shields.io/badge/Python-3.10+-#2D7044?style=for-the-badge&logo=python&logoColor=white)
+  ![License](https://img.shields.io/badge/License-MIT-blue?style=for-the-badge)
+  ![Coverage](https://img.shields.io/badge/Coverage-%E2%89%A575%25-success?style=for-the-badge)
 </p>
 
 The test suite covers 538 cases and is enforced on every CI build with a coverage gate (`--cov-fail-under=75`).
