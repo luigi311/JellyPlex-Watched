@@ -63,7 +63,7 @@ plex:
   - name: plex-main # unique identifier, referenced everywhere below
     baseurl: http://plex.lan:32400
     sync_to: [jellyfin-main, emby-main] # pushes TO these (bidirectional below)
-    token: "PLEX_TOKEN_HERE" # preferred auth path; not the server's own PlexOnlineToken (see README)
+    token: "PLEX_TOKEN_HERE" # preferred auth path; get one with `login plex` (see README), never the server's own PlexOnlineToken
     ssl_bypass: false
 
   - name: plex-readonly # auth via username/password/servername triple

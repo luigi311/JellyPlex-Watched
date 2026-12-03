@@ -12,6 +12,7 @@ from plexapi.video import Episode, Movie, Show
 from requests.adapters import HTTPAdapter as RequestsHTTPAdapter
 from urllib3.poolmanager import PoolManager
 
+from src import plex_identity
 from src.functions import (
     filename_from_any_path,
     log_marked,
@@ -138,6 +139,10 @@ class Plex:
     ) -> None:
         self.app_settings: AppSettings = app_settings
         self.server_settings = server_settings
+
+        # Name JellyPlex-Watched, not plexapi, in the requests below and in
+        # the token's device record on plex.tv.
+        plex_identity.apply_to_plexapi()
 
         self.server_type: str = "Plex"
         if server_settings.ssl_bypass:

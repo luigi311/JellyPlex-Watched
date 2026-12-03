@@ -188,25 +188,66 @@ loading rather than being ignored.
 
 Legacy mapping pairs that differ only by case produce one alias per server.
 
+### Getting a Plex token
+
+Run `login plex` to get a Plex token for JellyPlex-Watched. It needs no
+configuration, so it works before `config.yaml` exists:
+
+```bash
+# Docker
+docker run --rm -it luigi311/jellyplex-watched:latest login plex
+# Baremetal
+uv run main.py login plex
+# Inside a container that is already running
+docker exec -it <container> python main.py login plex
+```
+
+The command prints a four-character code. Within 15 minutes, go to
+[plex.tv/link](https://plex.tv/link), sign in with the Plex account that owns
+the server, and enter the code. Use the owner's account because
+JellyPlex-Watched reaches the other users' watched state through it. The
+command then prints the token. Put it on the Plex server's `token:` line in
+`config.yaml`, or pass it with `JPW_SERVER_TOKENS` (see
+[Credentials and named overrides](#credentials-and-named-overrides)). The
+token is the only thing written to standard output, so
+`uv run main.py login plex > plex.token` saves it to a file while the
+instructions still appear in the terminal. Keep the token private: it works
+like a password for your Plex account.
+
+The token belongs to a new device in your Plex account, listed under
+Authorized Devices in the account settings as JellyPlex-Watched. It doesn't
+expire, but removing the device revokes it. Each run of `login plex` adds
+another device, so remove the ones you no longer use.
+
+JellyPlex-Watched names itself, with its own version, on every Plex request,
+and plex.tv shows that name and version on the token's device. A token made
+some other way gets the same name once JellyPlex-Watched uses it; plex.tv keeps
+the product it was created with. To send different values, set plexapi's
+`PLEXAPI_HEADER_DEVICE_NAME`, `PLEXAPI_HEADER_PRODUCT`, or
+`PLEXAPI_HEADER_VERSION` environment variables; JellyPlex-Watched leaves those
+alone.
+
+Don't use either of these tokens instead:
+
+- The Plex server's own token (`PlexOnlineToken` in Plex Media Server's
+  `Preferences.xml`). plex.tv records the client details that
+  JellyPlex-Watched sends through plexapi, including
+  `X-Plex-Provides: controller`, on the device that a token belongs to. With
+  the server's token, that device is the server, so plex.tv stops listing it
+  as a server and Plex apps stop showing it until Plex Media Server restarts
+  ([#374](https://github.com/luigi311/JellyPlex-Watched/issues/374)).
+- The token shown in Plex Web's XML view. Plex says it is
+  [only valid temporarily](https://support.plex.tv/articles/204059436-finding-an-authentication-token-x-plex-token/),
+  so recurring syncs stop working when it expires.
+
 ### Credentials and named overrides
 
-Plex token authentication requires a `baseurl`. Account authentication uses
-the `username`, `password`, and `servername` triple and discovers the server
-through the Plex account, so `baseurl` may be omitted. Legacy account variables
-`PLEX_USERNAME`, `PLEX_PASSWORD`, and `PLEX_SERVERNAME` work without
-`PLEX_BASEURL` as well.
-
-Don't use the Plex server's own token (`PlexOnlineToken` in Plex Media
-Server's `Preferences.xml`). plex.tv records the client details that plexapi
-sends, including `X-Plex-Provides: controller` and plexapi's version, on the
-device that a token belongs to. With the server's token, that device is the
-server, so plex.tv stops listing it as a server and Plex apps stop showing it
-until Plex Media Server restarts
-([#374](https://github.com/luigi311/JellyPlex-Watched/issues/374)). Use a
-token from your own sign-in instead
-([finding a token](https://support.plex.tv/articles/204059436-finding-an-authentication-token-x-plex-token/),
-the Plex Web method), or a dedicated one linked at
-[plex.tv/link](https://plex.tv/link).
+Plex token authentication requires a `baseurl`; see
+[Getting a Plex token](#getting-a-plex-token) for the token itself. Account
+authentication uses the `username`, `password`, and `servername` triple and
+discovers the server through the Plex account, so `baseurl` may be omitted.
+Legacy account variables `PLEX_USERNAME`, `PLEX_PASSWORD`, and
+`PLEX_SERVERNAME` work without `PLEX_BASEURL` as well.
 
 Legacy URL/token lists and username/password/server-name lists are independent.
 If both authentication modes are configured, both sets of Plex connections are
@@ -336,6 +377,12 @@ environment values; the regular loop does not live-reload configuration.
   cp sample.config.yaml config.yaml
   ```
 
+- Get a Plex token (see [Getting a Plex token](#getting-a-plex-token)):
+
+  ```bash
+  uv run main.py login plex
+  ```
+
 - Run
 
   ```bash
@@ -373,6 +420,12 @@ that user. For a read-only container filesystem, provide a writable volume
 or tmpfs for both paths.
 
 #### With a YAML configuration
+
+- Get a Plex token (see [Getting a Plex token](#getting-a-plex-token)):
+
+  ```bash
+  docker run --rm -it luigi311/jellyplex-watched:latest login plex
+  ```
 
 - Copy [`sample.config.yaml`](sample.config.yaml) to `config.yaml`, edit it,
   restrict it to your application user, and mount it into the container. The
@@ -417,7 +470,7 @@ username/password/server name fields. A legacy `PLEX_TOKEN` without
 
 - Plex
 
-  - Plex apps stop showing your server some time after JellyPlex-Watched starts, and a Plex Media Server restart brings it back until the next run: JellyPlex-Watched is using the server's own token, so plex.tv now lists the server with plexapi's version and `provides="controller"`. Switch to another token (see [Credentials and named overrides](#credentials-and-named-overrides)) and restart Plex Media Server once.
+  - Plex apps stop showing your server some time after JellyPlex-Watched starts, and a Plex Media Server restart brings it back until the next run: JellyPlex-Watched is using the server's own token, so plex.tv now lists the server with `provides="controller"` and JellyPlex-Watched's version (plexapi's in older releases). Switch to a token from `login plex` (see [Getting a Plex token](#getting-a-plex-token)) and restart Plex Media Server once.
 
 - Jellyfin
 

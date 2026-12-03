@@ -34,6 +34,13 @@ if __name__ == "__main__":
         print("This script requires Python 3.12 or higher")
         sys.exit(1)
 
+    # `main.py login ...` gets a token and exits. It runs before any
+    # configuration is loaded, so it works before config.yaml exists.
+    if sys.argv[1:2] == ["login"]:
+        from src.login import main as login_main
+
+        sys.exit(login_main(sys.argv[2:]))
+
     from src.main import main
 
     try:

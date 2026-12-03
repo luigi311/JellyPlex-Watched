@@ -202,6 +202,30 @@ def _check_invalid_configuration(image: str) -> None:
         raise RuntimeError("startup failure exposed the synthetic credential")
 
 
+def _check_login_without_configuration(image: str) -> None:
+    # `login` must run before any configuration exists. --help stops before
+    # plex.tv is contacted.
+    result = _docker(
+        [
+            "run",
+            "--rm",
+            "--env",
+            "ENV_FILE=/app/missing.env",
+            "--env",
+            "YAML_FILE=/app/config/missing.yaml",
+            image,
+            "login",
+            "plex",
+            "--help",
+        ],
+        capture_output=True,
+    )
+    if result.returncode:
+        raise RuntimeError("login without configuration failed:\n" + result.stderr)
+    if "plex.tv/link" not in result.stdout:
+        raise RuntimeError("login help did not describe the plex.tv/link flow")
+
+
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Run Docker startup smoke checks.")
     parser.add_argument("--image", required=True)
@@ -213,6 +237,7 @@ def main() -> int:
     _check_startup_paths(args.image)
     _check_non_root_startup(args.image)
     _check_invalid_configuration(args.image)
+    _check_login_without_configuration(args.image)
     return 0
 
 
