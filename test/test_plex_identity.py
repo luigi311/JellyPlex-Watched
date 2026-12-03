@@ -42,9 +42,8 @@ def plexapi_headers(monkeypatch: pytest.MonkeyPatch) -> Iterator[dict[str, str]]
     plexapi.BASE_HEADERS.update(saved)
 
 
-def test_identity_headers_name_jellyplex_watched_and_its_version(
-    plexapi_headers: dict[str, str],
-) -> None:
+@pytest.mark.usefixtures("plexapi_headers")
+def test_identity_headers_name_jellyplex_watched_and_its_version() -> None:
     with (ROOT / "pyproject.toml").open("rb") as file:
         version = tomllib.load(file)["project"]["version"]
 
@@ -55,8 +54,9 @@ def test_identity_headers_name_jellyplex_watched_and_its_version(
     }
 
 
+@pytest.mark.usefixtures("plexapi_headers")
 def test_identity_headers_leave_out_an_unknown_version(
-    plexapi_headers: dict[str, str], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     monkeypatch.setattr(plex_identity, "_PYPROJECT", tmp_path / "missing.toml")
     plex_identity.jpw_version.cache_clear()
@@ -83,8 +83,9 @@ def test_apply_updates_the_headers_every_plexapi_request_uses(
     assert plexapi_headers["X-Plex-Provides"] == provides
 
 
+@pytest.mark.usefixtures("plexapi_headers")
 def test_identity_headers_use_plexapi_config_values(
-    plexapi_headers: dict[str, str], monkeypatch: pytest.MonkeyPatch
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("PLEXAPI_HEADER_DEVICE_NAME", "my-sync-box")
     monkeypatch.setattr(plexapi.CONFIG, "data", {"header": {"version": "custom-1"}})
