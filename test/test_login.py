@@ -325,6 +325,7 @@ def test_main_py_exits_zero_after_printing_the_token(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     def linked(*, stderr: TextIO) -> str:
+        print("Enter the code at https://plex.tv/link", file=stderr)
         return LINKED_DEVICE
 
     monkeypatch.setattr(login, "login_plex", linked)
@@ -334,4 +335,6 @@ def test_main_py_exits_zero_after_printing_the_token(
         runpy.run_path(str(ROOT / "main.py"), run_name="__main__")
 
     assert exit_info.value.code == 0
-    assert capsys.readouterr().out == f"{LINKED_DEVICE}\n"
+    captured = capsys.readouterr()
+    assert captured.out == f"{LINKED_DEVICE}\n"
+    assert "plex.tv/link" in captured.err
