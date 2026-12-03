@@ -129,8 +129,9 @@ def test_readme_prefixed_configuration_snippet_loads_against_sample(
 
 
 def test_readme_login_commands_match_the_cli() -> None:
-    from src.login import _parser
+    import runpy
 
+    parser = runpy.run_path(str(ROOT / "main.py"), run_name="jpw_entry")["_parser"]()
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     commands = re.findall(
         r"(?:main\.py|jellyplex-watched:latest) (login [^\n`>]*)", readme
@@ -138,6 +139,6 @@ def test_readme_login_commands_match_the_cli() -> None:
 
     assert commands
     for command in commands:
-        args = _parser().parse_args(command.split()[1:])
-        assert args.service == "plex"
+        args = parser.parse_args(command.split())
+        assert (args.command, args.server) == ("login", "plex")
     assert "`login plex`" in (ROOT / "sample.config.yaml").read_text(encoding="utf-8")

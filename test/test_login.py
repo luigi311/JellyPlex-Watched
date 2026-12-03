@@ -4,7 +4,7 @@ import runpy
 import sys
 from io import StringIO
 from pathlib import Path
-from typing import ClassVar
+from typing import Any, ClassVar, TextIO
 
 import plexapi
 import pytest
@@ -83,29 +83,27 @@ class Clock:
         self.now += seconds
 
 
-def _run(**fake_options) -> tuple[int, str, str, Clock]:
+def _run(clock: Clock | None = None, **fake_options) -> tuple[str, str, Clock]:
     FakePinLogin.instances.clear()
-    stdout, stderr, clock = StringIO(), StringIO(), Clock()
+    stderr, clock = StringIO(), clock or Clock()
 
     def factory(*, headers: dict[str, str]) -> FakePinLogin:
         return FakePinLogin(headers=headers, **fake_options)
 
-    code = login.login_plex(
-        stdout=stdout,
+    token = login.login_plex(
         stderr=stderr,
         pin_login_factory=factory,
         account_name=lambda headers, token: "plexowner",
         sleep=clock.sleep,
         monotonic=clock.monotonic,
     )
-    return code, stdout.getvalue(), stderr.getvalue(), clock
+    return token, stderr.getvalue(), clock
 
 
-def test_login_prints_only_the_token_on_stdout() -> None:
-    code, stdout, stderr, clock = _run()
+def test_login_returns_the_token_and_keeps_it_out_of_stderr() -> None:
+    token, stderr, clock = _run()
 
-    assert code == 0
-    assert stdout == "new-device-token\n"
+    assert token == "new-device-token"
     assert "new-device-token" not in stderr
     assert "https://plex.tv/link" in stderr
     assert "ABCD" in stderr
@@ -139,45 +137,42 @@ def test_login_keeps_identity_headers_set_in_plexapi_config(
 
 
 def test_login_gives_up_when_the_pin_lifetime_runs_out() -> None:
-    code, stdout, stderr, clock = _run(linked_after=None)
+    clock = Clock()
 
-    assert code == 1
-    assert stdout == ""
-    assert "expired" in stderr
+    with pytest.raises(login.LoginError, match="expired"):
+        _run(clock, linked_after=None)
+
     assert clock.now >= login.PIN_LIFETIME_SECONDS
 
 
 def test_login_stops_when_plex_tv_reports_the_pin_expired() -> None:
-    code, stdout, stderr, clock = _run(linked_after=None, expire_after=3)
+    clock = Clock()
 
-    assert code == 1
-    assert stdout == ""
-    assert "Run the command again" in stderr
+    with pytest.raises(login.LoginError, match="run the command again"):
+        _run(clock, linked_after=None, expire_after=3)
+
     assert len(clock.sleeps) == 2
 
 
-def test_login_reports_a_failed_code_request() -> None:
-    code, stdout, stderr, _ = _run(pin_error=requests.ConnectionError("offline"))
+def test_login_raises_when_plex_tv_gives_no_code() -> None:
+    offline = requests.ConnectionError("offline")
 
-    assert code == 1
-    assert stdout == ""
-    assert "Could not get a code from plex.tv" in stderr
+    with pytest.raises(login.LoginError, match="could not get a code") as error:
+        _run(pin_error=offline)
+
+    assert error.value.__cause__ is offline
 
 
-def test_login_reports_a_missing_token() -> None:
-    code, stdout, stderr, _ = _run(token=None)
-
-    assert code == 1
-    assert stdout == ""
-    assert "no token" in stderr
+def test_login_raises_when_plex_tv_returns_no_token() -> None:
+    with pytest.raises(login.LoginError, match="no token"):
+        _run(token=None)
 
 
 def test_login_omits_the_account_name_when_plex_tv_does_not_give_one() -> None:
     FakePinLogin.instances.clear()
-    stdout, stderr, clock = StringIO(), StringIO(), Clock()
+    stderr, clock = StringIO(), Clock()
 
-    code = login.login_plex(
-        stdout=stdout,
+    token = login.login_plex(
         stderr=stderr,
         pin_login_factory=lambda *, headers: FakePinLogin(headers=headers),
         account_name=lambda headers, token: None,
@@ -185,8 +180,7 @@ def test_login_omits_the_account_name_when_plex_tv_does_not_give_one() -> None:
         monotonic=clock.monotonic,
     )
 
-    assert code == 0
-    assert stdout.getvalue() == "new-device-token\n"
+    assert token == "new-device-token"
     assert stderr.getvalue().count("Linked.") == 1
 
 
@@ -229,26 +223,75 @@ def test_account_name_is_optional_when_plex_tv_fails(
     assert login.plex_account_name(login.plex_headers("x"), "token") is None
 
 
-def test_main_cancels_cleanly_on_ctrl_c(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+@pytest.fixture
+def entry() -> dict[str, Any]:
+    """main.py's functions, loaded without running its __main__ block."""
+    return runpy.run_path(str(ROOT / "main.py"), run_name="jpw_entry")
+
+
+def test_main_parser_accepts_login_for_plex_only(
+    entry: dict[str, Any], capsys: pytest.CaptureFixture[str]
 ) -> None:
-    def interrupted(**kwargs) -> int:
+    parser = entry["_parser"]()
+
+    assert parser.prog == "main"
+    assert parser.parse_args([]).command is None
+    args = parser.parse_args(["login", "plex"])
+    assert (args.command, args.server) == ("login", "plex")
+
+    with pytest.raises(SystemExit) as exit_info:
+        parser.parse_args(["login", "jellyfin"])
+    assert exit_info.value.code == 2
+    assert "invalid choice" in capsys.readouterr().err
+
+
+def test_main_login_prints_only_the_token_on_stdout(
+    entry: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    def linked(*, stderr: TextIO) -> str:
+        print("instructions", file=stderr)
+        return "new-device-token"
+
+    monkeypatch.setattr(login, "login_plex", linked)
+
+    assert entry["_login"]("plex") == 0
+    captured = capsys.readouterr()
+    assert captured.out == "new-device-token\n"
+    assert "new-device-token" not in captured.err
+
+
+def test_main_login_reports_a_login_error(
+    entry: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    def failed(*, stderr: TextIO) -> str:
+        raise login.LoginError("the code expired")
+
+    monkeypatch.setattr(login, "login_plex", failed)
+
+    assert entry["_login"]("plex") == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "Login failed: the code expired" in captured.err
+
+
+def test_main_login_cancels_cleanly_on_ctrl_c(
+    entry: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    def interrupted(*, stderr: TextIO) -> str:
         raise KeyboardInterrupt
 
     monkeypatch.setattr(login, "login_plex", interrupted)
 
-    assert login.main(["plex"]) == 130
+    assert entry["_login"]("plex") == 130
     captured = capsys.readouterr()
     assert captured.out == ""
     assert "Cancelled" in captured.err
-
-
-def test_main_requires_a_known_service(capsys: pytest.CaptureFixture[str]) -> None:
-    with pytest.raises(SystemExit) as exit_info:
-        login.main(["jellyfin"])
-
-    assert exit_info.value.code == 2
-    assert "invalid choice" in capsys.readouterr().err
 
 
 def test_main_py_runs_login_without_loading_configuration(

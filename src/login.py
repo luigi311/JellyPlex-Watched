@@ -1,22 +1,21 @@
 """Get a Plex token for JellyPlex-Watched with Plex's PIN flow.
 
-``python main.py login plex`` asks plex.tv for a four-character code, waits
-while the user enters it at https://plex.tv/link, and prints the token of the
-new device. The token belongs to a device of its own, so it does not expire
-like a Plex Web token, and plexapi's client details never land on the Plex
-Media Server's own device record (#374).
+``python main.py login plex`` calls :func:`login_plex`, which asks plex.tv for a
+four-character code, waits while the user enters it at https://plex.tv/link,
+and returns the token of the new device. The token belongs to a device of its
+own, so it does not expire like a Plex Web token, and plexapi's client details
+never land on the Plex Media Server's own device record (#374).
 
-Only the token goes to stdout; everything else goes to stderr, so the token can
-be captured with shell redirection. Nothing is logged or written to disk.
+Instructions go to stderr and main.py prints only the token to stdout, so the
+token can be captured with shell redirection. Nothing is logged or written to
+disk. Failures raise :class:`LoginError`.
 """
 
 from __future__ import annotations
 
-import argparse
-import sys
 import time
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable
 from typing import Protocol, TextIO
 
 import requests
@@ -30,6 +29,10 @@ USER_URL = "https://plex.tv/api/v2/user"
 PIN_LIFETIME_SECONDS = 900
 POLL_INTERVAL_SECONDS = 2
 REQUEST_TIMEOUT_SECONDS = 15
+
+
+class LoginError(Exception):
+    """The login didn't produce a token. The message says why."""
 
 
 class PinLogin(Protocol):
@@ -67,25 +70,28 @@ def plex_account_name(headers: dict[str, str], token: str) -> str | None:
 
 def login_plex(
     *,
-    stdout: TextIO,
     stderr: TextIO,
     pin_login_factory: Callable[..., PinLogin] = MyPlexPinLogin,
     account_name: Callable[[dict[str, str], str], str | None] = plex_account_name,
     sleep: Callable[[float], None] = time.sleep,
     monotonic: Callable[[], float] = time.monotonic,
     timeout: float = PIN_LIFETIME_SECONDS,
-) -> int:
+) -> str:
+    """Link a new JellyPlex-Watched device to a Plex account and return its token.
+
+    Instructions and progress go to ``stderr``. Raises :class:`LoginError` if
+    plex.tv gives no code, the code expires, or no token comes back.
+    """
     headers = plex_headers(f"jellyplex-watched-{uuid.uuid4()}")
     pin_login = pin_login_factory(headers=headers)
 
+    # plexapi raises several kinds of request error here; report any of them.
     try:
         code = pin_login.pin
-    except Exception as error:  # noqa: BLE001 - plexapi raises several request errors.
-        print(f"Could not get a code from plex.tv: {error}", file=stderr)
-        return 1
+    except Exception as error:
+        raise LoginError(f"could not get a code from plex.tv: {error}") from error
     if not code:
-        print("Could not get a code from plex.tv.", file=stderr)
-        return 1
+        raise LoginError("could not get a code from plex.tv")
 
     print(
         f"Go to {LINK_URL}, sign in with the Plex account that owns the server,\n"
@@ -98,17 +104,14 @@ def login_plex(
     deadline = monotonic() + timeout
     while not pin_login.checkLogin():
         if pin_login.expired or monotonic() >= deadline:
-            print(
-                "The code expired or plex.tv stopped answering. Run the command again.",
-                file=stderr,
+            raise LoginError(
+                "the code expired or plex.tv stopped answering; run the command again"
             )
-            return 1
         sleep(POLL_INTERVAL_SECONDS)
 
     token = pin_login.token
     if not token:
-        print("plex.tv accepted the code but returned no token.", file=stderr)
-        return 1
+        raise LoginError("plex.tv accepted the code but returned no token")
 
     name = account_name(headers, token)
     linked = f"Linked to the Plex account {name}." if name else "Linked."
@@ -119,33 +122,4 @@ def login_plex(
         file=stderr,
         flush=True,
     )
-    print(token, file=stdout, flush=True)
-    return 0
-
-
-def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        prog="main.py login",
-        description="Get a token for JellyPlex-Watched by linking it to a media server account.",
-    )
-    services = parser.add_subparsers(dest="service", required=True, metavar="SERVICE")
-    services.add_parser(
-        "plex",
-        help="link with a code at plex.tv/link and print a Plex token",
-        description=(
-            "Link JellyPlex-Watched to your Plex account with a code entered at "
-            f"{LINK_URL}, then print the token of the new device."
-        ),
-    )
-    return parser
-
-
-def main(argv: Sequence[str] | None = None) -> int:
-    args = _parser().parse_args(argv)
-    if args.service != "plex":  # pragma: no cover - argparse limits the choices.
-        return 2
-    try:
-        return login_plex(stdout=sys.stdout, stderr=sys.stderr)
-    except KeyboardInterrupt:
-        print("\nCancelled.", file=sys.stderr)
-        return 130
+    return token
