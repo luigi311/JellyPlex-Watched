@@ -196,6 +196,18 @@ through the Plex account, so `baseurl` may be omitted. Legacy account variables
 `PLEX_USERNAME`, `PLEX_PASSWORD`, and `PLEX_SERVERNAME` work without
 `PLEX_BASEURL` as well.
 
+Don't use the Plex server's own token (`PlexOnlineToken` in Plex Media
+Server's `Preferences.xml`). plex.tv records the client details that plexapi
+sends, including `X-Plex-Provides: controller` and plexapi's version, on the
+device that a token belongs to. With the server's token, that device is the
+server, so plex.tv stops listing it as a server and Plex apps stop showing it
+until Plex Media Server restarts
+([#374](https://github.com/luigi311/JellyPlex-Watched/issues/374)). Use a
+token from your own sign-in instead
+([finding a token](https://support.plex.tv/articles/204059436-finding-an-authentication-token-x-plex-token/),
+the Plex Web method), or a dedicated one linked at
+[plex.tv/link](https://plex.tv/link).
+
 Legacy URL/token lists and username/password/server-name lists are independent.
 If both authentication modes are configured, both sets of Plex connections are
 created; no padding is required between the two modes. With multiple servers,
@@ -402,6 +414,10 @@ username/password/server name fields. A legacy `PLEX_TOKEN` without
   ```
 
 ## Troubleshooting/Issues
+
+- Plex
+
+  - Plex apps stop showing your server some time after JellyPlex-Watched starts, and a Plex Media Server restart brings it back until the next run: JellyPlex-Watched is using the server's own token, so plex.tv now lists the server with plexapi's version and `provides="controller"`. Switch to another token (see [Credentials and named overrides](#credentials-and-named-overrides)) and restart Plex Media Server once.
 
 - Jellyfin
 
