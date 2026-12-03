@@ -126,3 +126,19 @@ def test_readme_prefixed_configuration_snippet_loads_against_sample(
     token = settings.plex[0].token
     assert token is not None
     assert token.get_secret_value() == "replacement-token"
+
+
+def test_readme_login_commands_match_the_cli() -> None:
+    import runpy
+
+    parser = runpy.run_path(str(ROOT / "main.py"), run_name="jpw_entry")["_parser"]()
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    commands = re.findall(
+        r"(?:main\.py|jellyplex-watched:latest) (login [^\n`>]*)", readme
+    )
+
+    assert commands
+    for command in commands:
+        args = parser.parse_args(command.split())
+        assert (args.command, args.server) == ("login", "plex")
+    assert "`login plex`" in (ROOT / "sample.config.yaml").read_text(encoding="utf-8")
