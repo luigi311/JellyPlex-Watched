@@ -52,22 +52,21 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _login(server: str) -> int:
+def _login(server: str) -> None:
     from src.login import LoginError, login_plex
 
-    if server != "plex":  # pragma: no cover - argparse limits the choices.
-        raise ValueError(f"unsupported server: {server}")
     try:
-        token = login_plex(stderr=sys.stderr)
+        if server == "plex":
+            token = login_plex(stderr=sys.stderr)
+        else:  # pragma: no cover - argparse limits the choices.
+            raise ValueError(f"unsupported server: {server}")
     except LoginError as error:
-        print(f"Login failed: {error}", file=sys.stderr)
-        return 1
+        sys.exit(f"Login failed: {error}")
     except KeyboardInterrupt:
         print("\nCancelled.", file=sys.stderr)
-        return 130
+        sys.exit(130)
     # Only the token goes to stdout, so `main.py login plex > plex.token` works.
     print(token, flush=True)
-    return 0
 
 
 if __name__ == "__main__":
@@ -81,7 +80,8 @@ if __name__ == "__main__":
     # `login` gets a token and exits. It runs before any configuration is
     # loaded, so it works before config.yaml exists.
     if args.command == "login":
-        sys.exit(_login(args.server))
+        _login(args.server)
+        sys.exit(0)
 
     from src.main import main
 

@@ -258,7 +258,7 @@ def test_main_login_prints_only_the_token_on_stdout(
 
     monkeypatch.setattr(login, "login_plex", linked)
 
-    assert entry["_login"]("plex") == 0
+    assert entry["_login"]("plex") is None
     captured = capsys.readouterr()
     assert captured.out == f"{LINKED_DEVICE}\n"
     assert LINKED_DEVICE not in captured.err
@@ -274,10 +274,12 @@ def test_main_login_reports_a_login_error(
 
     monkeypatch.setattr(login, "login_plex", failed)
 
-    assert entry["_login"]("plex") == 1
-    captured = capsys.readouterr()
-    assert captured.out == ""
-    assert "Login failed: the code expired" in captured.err
+    with pytest.raises(SystemExit) as exit_info:
+        entry["_login"]("plex")
+
+    # SystemExit with a message prints it to stderr and exits with status 1.
+    assert exit_info.value.code == "Login failed: the code expired"
+    assert capsys.readouterr().out == ""
 
 
 def test_main_login_cancels_cleanly_on_ctrl_c(
@@ -290,7 +292,10 @@ def test_main_login_cancels_cleanly_on_ctrl_c(
 
     monkeypatch.setattr(login, "login_plex", interrupted)
 
-    assert entry["_login"]("plex") == 130
+    with pytest.raises(SystemExit) as exit_info:
+        entry["_login"]("plex")
+
+    assert exit_info.value.code == 130
     captured = capsys.readouterr()
     assert captured.out == ""
     assert "Cancelled" in captured.err
@@ -314,3 +319,19 @@ def test_main_py_runs_login_without_loading_configuration(
 
     assert exit_info.value.code == 0
     assert "plex.tv/link" in capsys.readouterr().out
+
+
+def test_main_py_exits_zero_after_printing_the_token(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def linked(*, stderr: TextIO) -> str:
+        return LINKED_DEVICE
+
+    monkeypatch.setattr(login, "login_plex", linked)
+    monkeypatch.setattr(sys, "argv", ["main.py", "login", "plex"])
+
+    with pytest.raises(SystemExit) as exit_info:
+        runpy.run_path(str(ROOT / "main.py"), run_name="__main__")
+
+    assert exit_info.value.code == 0
+    assert capsys.readouterr().out == f"{LINKED_DEVICE}\n"
