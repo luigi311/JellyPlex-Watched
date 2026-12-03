@@ -1,6 +1,6 @@
 [project]
 name = "jellyplex-watched"
-version = "9.0.0"
+version = "9.1.0"
 description = "Sync watched between media servers locally"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -22,3 +22,6 @@ dev = [
     "types-requests>=2.33.0.20260408",
     "vulture>=2.16",
 ]
+
+[tool.uv]
+exclude-newer = "5 days"
