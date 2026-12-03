@@ -13,6 +13,8 @@ import requests
 from src import login
 
 ROOT = Path(__file__).resolve().parents[1]
+# What the fake plex.tv hands back for the new device.
+LINKED_DEVICE = "new-device-token"
 
 
 @pytest.fixture(autouse=True)
@@ -38,7 +40,7 @@ class FakePinLogin:
         headers: dict[str, str],
         code: str | None = "ABCD",
         linked_after: int | None = 2,
-        token: str | None = "new-device-token",
+        token: str | None = LINKED_DEVICE,
         expire_after: int | None = None,
         pin_error: Exception | None = None,
     ) -> None:
@@ -103,8 +105,8 @@ def _run(clock: Clock | None = None, **fake_options) -> tuple[str, str, Clock]:
 def test_login_returns_the_token_and_keeps_it_out_of_stderr() -> None:
     token, stderr, clock = _run()
 
-    assert token == "new-device-token"
-    assert "new-device-token" not in stderr
+    assert token == LINKED_DEVICE
+    assert LINKED_DEVICE not in stderr
     assert "https://plex.tv/link" in stderr
     assert "ABCD" in stderr
     assert "plexowner" in stderr
@@ -180,7 +182,7 @@ def test_login_omits_the_account_name_when_plex_tv_does_not_give_one() -> None:
         monotonic=clock.monotonic,
     )
 
-    assert token == "new-device-token"
+    assert token == LINKED_DEVICE
     assert stderr.getvalue().count("Linked.") == 1
 
 
@@ -203,11 +205,11 @@ def test_account_name_sends_the_new_token_with_the_device_headers(
     monkeypatch.setattr(login.requests, "get", fake_get)
     headers = login.plex_headers("jellyplex-watched-test")
 
-    assert login.plex_account_name(headers, "new-device-token") == "plexowner"
+    assert login.plex_account_name(headers, LINKED_DEVICE) == "plexowner"
     assert sent["url"] == login.USER_URL
     assert sent["headers"] == {
         **headers,
-        "X-Plex-Token": "new-device-token",
+        "X-Plex-Token": LINKED_DEVICE,
         "Accept": "application/json",
     }
 
@@ -252,14 +254,14 @@ def test_main_login_prints_only_the_token_on_stdout(
 ) -> None:
     def linked(*, stderr: TextIO) -> str:
         print("instructions", file=stderr)
-        return "new-device-token"
+        return LINKED_DEVICE
 
     monkeypatch.setattr(login, "login_plex", linked)
 
     assert entry["_login"]("plex") == 0
     captured = capsys.readouterr()
-    assert captured.out == "new-device-token\n"
-    assert "new-device-token" not in captured.err
+    assert captured.out == f"{LINKED_DEVICE}\n"
+    assert LINKED_DEVICE not in captured.err
 
 
 def test_main_login_reports_a_login_error(
