@@ -1,18 +1,30 @@
 from __future__ import annotations
 
-import os
-import subprocess
+import runpy
 import sys
 from io import StringIO
 from pathlib import Path
 from typing import ClassVar
 
+import plexapi
 import pytest
 import requests
 
 from src import login
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+@pytest.fixture(autouse=True)
+def default_plexapi_config(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Ignore PLEXAPI_HEADER_* variables and a developer's plexapi config.ini."""
+    for name in (
+        "PLEXAPI_HEADER_PRODUCT",
+        "PLEXAPI_HEADER_DEVICE_NAME",
+        "PLEXAPI_HEADER_VERSION",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(plexapi.CONFIG, "data", {})
 
 
 class FakePinLogin:
@@ -112,6 +124,18 @@ def test_login_identifies_a_new_jellyplex_watched_device() -> None:
     assert first["X-Plex-Client-Identifier"].startswith("jellyplex-watched-")
     assert first["X-Plex-Client-Identifier"] != second["X-Plex-Client-Identifier"]
     assert "X-Plex-Token" not in first
+
+
+def test_login_keeps_identity_headers_set_in_plexapi_config(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("PLEXAPI_HEADER_DEVICE_NAME", "my-sync-box")
+
+    _run()
+
+    headers = FakePinLogin.instances[0].headers
+    assert headers["X-Plex-Device-Name"] == "my-sync-box"
+    assert headers["X-Plex-Product"] == "JellyPlex-Watched"
 
 
 def test_login_gives_up_when_the_pin_lifetime_runs_out() -> None:
@@ -227,22 +251,21 @@ def test_main_requires_a_known_service(capsys: pytest.CaptureFixture[str]) -> No
     assert "invalid choice" in capsys.readouterr().err
 
 
-def test_main_py_runs_login_without_loading_configuration(tmp_path: Path) -> None:
-    environment = {
-        **os.environ,
-        "YAML_FILE": str(tmp_path / "missing.yaml"),
-        "ENV_FILE": str(tmp_path / "missing.env"),
-    }
+def test_main_py_runs_login_without_loading_configuration(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import src.main
+    import src.settings
 
-    result = subprocess.run(
-        [sys.executable, "main.py", "login", "plex", "--help"],
-        cwd=ROOT,
-        env=environment,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    def no_settings(*args, **kwargs):
+        raise AssertionError("login must not load the configuration or sync")
 
-    assert result.returncode == 0, result.stderr
-    assert "plex.tv/link" in result.stdout
-    assert not (tmp_path / "missing.yaml").exists()
+    monkeypatch.setattr(src.settings, "load_settings", no_settings)
+    monkeypatch.setattr(src.main, "main", no_settings)
+    monkeypatch.setattr(sys, "argv", ["main.py", "login", "plex", "--help"])
+
+    with pytest.raises(SystemExit) as exit_info:
+        runpy.run_path(str(ROOT / "main.py"), run_name="__main__")
+
+    assert exit_info.value.code == 0
+    assert "plex.tv/link" in capsys.readouterr().out

@@ -22,6 +22,8 @@ IDENTITY_HEADERS = ("X-Plex-Product", "X-Plex-Device-Name", "X-Plex-Version")
 def plexapi_headers(monkeypatch: pytest.MonkeyPatch) -> Iterator[dict[str, str]]:
     """plexapi's shared headers, restored after the test."""
     saved = dict(plexapi.BASE_HEADERS)
+    # Ignore a developer's own ~/.config/plexapi/config.ini.
+    monkeypatch.setattr(plexapi.CONFIG, "data", {})
     for name in (
         "PLEXAPI_HEADER_PRODUCT",
         "PLEXAPI_HEADER_DEVICE_NAME",
@@ -40,7 +42,9 @@ def plexapi_headers(monkeypatch: pytest.MonkeyPatch) -> Iterator[dict[str, str]]
     plexapi.BASE_HEADERS.update(saved)
 
 
-def test_identity_headers_name_jellyplex_watched_and_its_version() -> None:
+def test_identity_headers_name_jellyplex_watched_and_its_version(
+    plexapi_headers: dict[str, str],
+) -> None:
     with (ROOT / "pyproject.toml").open("rb") as file:
         version = tomllib.load(file)["project"]["version"]
 
@@ -52,7 +56,7 @@ def test_identity_headers_name_jellyplex_watched_and_its_version() -> None:
 
 
 def test_identity_headers_leave_out_an_unknown_version(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    plexapi_headers: dict[str, str], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     monkeypatch.setattr(plex_identity, "_PYPROJECT", tmp_path / "missing.toml")
     plex_identity.jpw_version.cache_clear()
@@ -79,6 +83,19 @@ def test_apply_updates_the_headers_every_plexapi_request_uses(
     assert plexapi_headers["X-Plex-Provides"] == provides
 
 
+def test_identity_headers_use_plexapi_config_values(
+    plexapi_headers: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("PLEXAPI_HEADER_DEVICE_NAME", "my-sync-box")
+    monkeypatch.setattr(plexapi.CONFIG, "data", {"header": {"version": "custom-1"}})
+
+    assert plex_identity.identity_headers() == {
+        "X-Plex-Product": "JellyPlex-Watched",
+        "X-Plex-Device-Name": "my-sync-box",
+        "X-Plex-Version": "custom-1",
+    }
+
+
 def test_apply_keeps_headers_set_in_plexapi_config(
     plexapi_headers: dict[str, str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -97,7 +114,7 @@ def test_plex_adapter_applies_the_identity_before_connecting(
     settings = settings_override()
     seen: dict[str, str] = {}
 
-    def fake_login(self, *args):
+    def fake_login(_self, *args):
         seen.update({header: plexapi_headers[header] for header in IDENTITY_HEADERS})
         raise RuntimeError("stop after login")
 

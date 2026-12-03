@@ -42,11 +42,23 @@ def jpw_version() -> str | None:
 
 
 def identity_headers() -> dict[str, str]:
-    """Client headers that name JellyPlex-Watched as the product and device."""
-    headers = {"X-Plex-Product": PRODUCT, "X-Plex-Device-Name": PRODUCT}
+    """Client headers that name JellyPlex-Watched as the product and device.
+
+    A header the user set through plexapi's own configuration keeps that
+    value, so ``login plex`` and the sync send the same identity.
+    """
+    defaults = {"X-Plex-Product": PRODUCT, "X-Plex-Device-Name": PRODUCT}
     version = jpw_version()
     if version:
-        headers["X-Plex-Version"] = version
+        defaults["X-Plex-Version"] = version
+
+    headers: dict[str, str] = {}
+    for header, config_key in _PLEXAPI_CONFIG_KEYS.items():
+        configured = plexapi.CONFIG.get(config_key)
+        if configured is not None:
+            headers[header] = str(configured)
+        elif header in defaults:
+            headers[header] = defaults[header]
     return headers
 
 
@@ -54,9 +66,6 @@ def apply_to_plexapi() -> None:
     """Send JellyPlex-Watched's identity on every plexapi request.
 
     plexapi's request code shares one ``BASE_HEADERS`` dict, so it is updated
-    in place, the same way ``plexapi.sync`` adjusts it. Headers the user set
-    through plexapi's own configuration are left alone.
+    in place, the same way ``plexapi.sync`` adjusts it.
     """
-    for header, value in identity_headers().items():
-        if plexapi.CONFIG.get(_PLEXAPI_CONFIG_KEYS[header]) is None:
-            plexapi.BASE_HEADERS[header] = value
+    plexapi.BASE_HEADERS.update(identity_headers())

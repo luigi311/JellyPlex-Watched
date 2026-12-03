@@ -37,9 +37,11 @@ class PinLogin(Protocol):
     expired: bool
 
     @property
-    def pin(self) -> str | None: ...
+    def pin(self) -> str | None:
+        """The four-character code to enter at plex.tv/link."""
 
-    def checkLogin(self) -> bool: ...
+    def checkLogin(self) -> bool:
+        """Return True once the code has been entered and a token is ready."""
 
 
 def plex_headers(client_identifier: str) -> dict[str, str]:
