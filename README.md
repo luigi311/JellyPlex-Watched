@@ -480,8 +480,13 @@ environment:
 
 The application exits after one sync attempt. A Compose `restart: always` or
 `restart: unless-stopped` policy can start it again even after a clean exit.
-Apply changes to the Compose service with `docker compose up -d`. If you only
-edited the mounted `config.yaml`, run `docker compose restart <service>` to
+
+To manage this setting in `config.yaml`, remove `JPW_RUN_ONLY_ONCE` and
+`RUN_ONLY_ONCE` from the service environment and any `.env` file the application
+reads. Those values take precedence over YAML.
+
+Run `docker compose up -d` after changing the Compose service. After editing
+only a mounted configuration file, run `docker compose restart <service>` to
 reload it, replacing `<service>` with the name in your Compose file.
 
 ## Troubleshooting/Issues
