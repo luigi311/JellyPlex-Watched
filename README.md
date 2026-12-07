@@ -466,6 +466,22 @@ username/password/server name fields. A legacy `PLEX_TOKEN` without
      luigi311/jellyplex-watched:latest
   ```
 
+#### Run once with Docker Compose
+
+Set `run_only_once: true` in `config.yaml`, or set `JPW_RUN_ONLY_ONCE` in the
+Compose service environment (`RUN_ONLY_ONCE` is the legacy name). For example,
+add these settings to the JellyPlex-Watched service in your existing Compose file:
+
+```yaml
+restart: "no"
+environment:
+  JPW_RUN_ONLY_ONCE: "true"
+```
+
+The application exits after one sync attempt. A Compose `restart: always` or
+`restart: unless-stopped` policy can start it again even after a clean exit.
+Apply the updated service settings with `docker compose up -d`.
+
 ## Troubleshooting/Issues
 
 - Plex
