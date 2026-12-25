@@ -11,6 +11,8 @@ from src.emby import Emby
 from src.jellyfin import Jellyfin
 from src.jellyfin_emby import JellyfinEmby
 
+FAKE_API_KEY = "x"
+
 
 def three_servers():
     return settings_override(
@@ -19,12 +21,12 @@ def three_servers():
             {
                 "name": "jellyfin-main",
                 "baseurl": "http://main",
-                "token": "x",
+                "token": FAKE_API_KEY,
                 "sync_to": ["jellyfin-remote", "emby-main"],
             },
-            {"name": "jellyfin-remote", "baseurl": "http://remote", "token": "x"},
+            {"name": "jellyfin-remote", "baseurl": "http://remote", "token": FAKE_API_KEY},
         ],
-        emby=[{"name": "emby-main", "baseurl": "http://emby", "token": "x"}],
+        emby=[{"name": "emby-main", "baseurl": "http://emby", "token": FAKE_API_KEY}],
     )
 
 
