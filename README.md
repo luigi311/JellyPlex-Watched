@@ -349,6 +349,8 @@ provider IDs and filenames from permitted histories, even when their watch state
 does not win, so a destination can match any known identifier for the item.
 Missing or failed fetch scopes are excluded, while a successfully fetched empty
 history can receive updates.
+A server that cannot be reached at the start of a pass is skipped for that pass,
+and the remaining servers still sync with each other.
 
 Comparisons use the same snapshot in dry-run and normal operation and follow
 permitted paths across servers. With a chain such as A → B → C, A's history is
