@@ -5,10 +5,10 @@ from math import floor
 
 import requests
 from loguru import logger
-from plexapi.library import MovieSection, ShowSection
+from plexapi.library import LibrarySection, MovieSection, ShowSection
 from plexapi.myplex import MyPlexAccount, MyPlexUser
 from plexapi.server import PlexServer
-from plexapi.video import Episode, Movie, Show
+from plexapi.video import Clip, Episode, Movie, Show
 from requests.adapters import HTTPAdapter as RequestsHTTPAdapter
 from urllib3.poolmanager import PoolManager
 
@@ -50,7 +50,7 @@ class HostNameIgnoringAdapter(RequestsHTTPAdapter):
 
 
 def extract_guids_from_item(
-    item: Movie | Show | Episode, generate_guids: bool
+    item: Movie | Show | Episode | Clip, generate_guids: bool
 ) -> dict[str, str]:
     # If GENERATE_GUIDS is set to False, then return an empty dict
     if not generate_guids:
@@ -66,7 +66,7 @@ def extract_guids_from_item(
 
 
 def extract_identifiers_from_item(
-    item: Movie | Show | Episode,
+    item: Movie | Show | Episode | Clip,
     generate_guids: bool,
     generate_locations: bool,
 ) -> MediaIdentifiers:
@@ -97,7 +97,7 @@ def extract_identifiers_from_item(
 
 
 def get_mediaitem(
-    item: Movie | Episode,
+    item: Movie | Episode | Clip,
     completed: bool,
     generate_guids: bool = True,
     generate_locations: bool = True,
@@ -234,7 +234,7 @@ class Plex:
                 library_title = library.title
                 library_type = library.type
 
-                if library_type not in ["movie", "show"]:
+                if library_type not in ["movie", "show", "clip"]:
                     logger.debug(
                         f"Plex: Skipping Library {library_title} found type {library_type}",
                     )
@@ -263,11 +263,11 @@ class Plex:
         return {
             library.title: library.type
             for library in user_plex.library.sections()
-            if library.type in {"movie", "show"}
+            if library.type in {"movie", "show", "clip"}
         }
 
     def get_user_library_watched(
-        self, user_name: str, user_plex: PlexServer, library: MovieSection | ShowSection
+        self, user_name: str, user_plex: PlexServer, library: MovieSection | ShowSection | LibrarySection
     ) -> LibraryData | None:
         try:
             logger.info(
@@ -277,7 +277,7 @@ class Plex:
 
             library_videos = user_plex.library.section(library.title)
 
-            if library.type == "movie":
+            if library.type in ("movie", "clip"):
                 for video in library_videos.search(
                     unwatched=False
                 ) + library_videos.search(inProgress=True):

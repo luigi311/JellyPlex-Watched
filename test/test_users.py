@@ -322,6 +322,8 @@ def test_adapters_write_cleanup_pending_fanout_targets(monkeypatch):
         library_name: str,
         library_id: str,
         dryrun: bool,
+        *,
+        library_type: str | None = None,
     ) -> list[WatchedWriteOutcome]:
         jellyfin_calls.append((user_name, user_id, library_name))
         return [
