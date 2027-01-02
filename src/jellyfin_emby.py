@@ -1219,9 +1219,15 @@ class JellyfinEmby:
                     destination_library_type = library_types.get(library_id)
                     if not destination_library_type:
                         if library_id not in inferred_library_types:
-                            inferred_library_types[library_id] = (
-                                self._infer_library_type(user_id, library_id)
-                            )
+                            try:
+                                inferred_library_types[library_id] = (
+                                    self._infer_library_type(user_id, library_id)
+                                )
+                            except Exception as e:  # noqa: BLE001 - Keep a failed lookup isolated to this destination.
+                                logger.error(
+                                    f"{self.server_type}: Failed to infer library type for {user_name} in {resolved_library_name}, {e}",
+                                )
+                                continue
                         destination_library_type = inferred_library_types[library_id]
                     if not self.app_settings.should_sync_scope(
                         user,

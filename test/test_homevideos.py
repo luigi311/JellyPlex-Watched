@@ -285,6 +285,39 @@ def test_update_watched_infers_homevideos_without_collection_type():
     assert "ParentId=upload-id" in server.query.call_args_list[1].args[0]
 
 
+def test_update_watched_inference_failure_skips_only_failed_library():
+    server = _jellyfin()
+    server.users = {"alice": "alice-id"}
+    server.query = Mock(
+        side_effect=[
+            {
+                "Items": [
+                    {"Name": "Upload", "Id": "bad-id"},
+                    {"Name": "Upload", "Id": "good-id"},
+                ]
+            },
+            RuntimeError("inference boom"),
+            {"Items": [{"Type": "Video"}]},
+        ]
+    )
+    server.update_user_watched = Mock(return_value=[])
+    updates = [
+        WatchedUpdate(
+            source_user="alice",
+            target_user="alice",
+            source_library="Upload",
+            target_library="Upload",
+            library_data=LibraryData(title="Upload"),
+        )
+    ]
+    Jellyfin.update_watched(server, updates, "plex-main")
+    server.update_user_watched.assert_called_once()
+    assert server.update_user_watched.call_args.args[4] == "good-id"
+    assert server.update_user_watched.call_args.kwargs == {
+        "library_type": "homevideos"
+    }
+
+
 def _plex_with_sections(sections):
     server = object.__new__(Plex)
     server.plex = Mock()
