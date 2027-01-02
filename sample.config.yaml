@@ -40,7 +40,7 @@ generate_locations: true # match items across servers via file paths
 # entries pass and the matching blacklist is ignored. Can be list or
 # new line entries. Name filters match a canonical identity or any mapped
 # alias, in either direction. Library types use the values reported by each adapter:
-# Plex uses movie/show; Jellyfin and Emby use movies/tvshows.
+# Plex uses movie/show/clip; Jellyfin and Emby use movies/tvshows/homevideos.
 # Without a library override, configured type filters require known types
 # for both source and destination libraries before writing history.
 # A user exception does not bypass library filters; a library exception does
@@ -53,8 +53,10 @@ blacklist_library_types: ["music", "photos"]
 whitelist_library_types:
   - "movie"
   - "show"
+  - "clip"
   - "movies"
   - "tvshows"
+  - "homevideos"
 
 # --- servers ----------------------------------------------------------------
 # A credential-only environment override can target these names without

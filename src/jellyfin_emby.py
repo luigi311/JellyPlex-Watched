@@ -32,6 +32,8 @@ from src.watched import (
     resulting_media_item,
 )
 
+_SUPPORTED_LIBRARY_TYPES = ("movies", "tvshows", "homevideos")
+
 
 def extract_identifiers_from_item(
     server_type: str,
@@ -261,6 +263,33 @@ class JellyfinEmby:
                 )
         return libraries
 
+    def _infer_library_type(self, user_id: str, library_id: str) -> str | None:
+        """Infer a library type from its items when CollectionType is unset."""
+        # Get first 100 items in library
+        library_items = self.query(
+            f"/Users/{user_id}/Items"
+            + f"?ParentId={library_id}&Recursive=True&excludeItemTypes=Folder&limit=100",
+            "get",
+        )
+        if not library_items or not isinstance(library_items, dict):
+            return None
+        fallback_type_mapping = {
+            "Movie": "movies",
+            "Episode": "tvshows",
+            "Video": "homevideos",
+        }
+        types = {
+            x.get("Type")
+            for x in library_items.get("Items", [])
+            if x.get("Type") in fallback_type_mapping
+        }
+        non_video_types = types - {"Video"}
+        if len(non_video_types) == 1:
+            return fallback_type_mapping[next(iter(non_video_types))]
+        if types == {"Video"}:
+            return "homevideos"
+        return None
+
     def get_user_libraries(self, user: tuple[str, str]) -> dict[str, str]:
         """Return supported libraries visible to this specific user."""
         user_name, user_id = user
@@ -283,38 +312,16 @@ class JellyfinEmby:
 
             # If collection type is not set, fallback based on media files
             if not library_type:
-                library_id = library.get("Id")
-                # Get first 100 items in library
-                library_items = self.query(
-                    f"/Users/{user_id}/Items"
-                    + f"?ParentId={library_id}&Recursive=True&excludeItemTypes=Folder&limit=100",
-                    "get",
+                library_type = self._infer_library_type(
+                    user_id, library.get("Id")
                 )
-
-                if not library_items or not isinstance(library_items, dict):
+                if not library_type:
                     logger.debug(
-                        f"{self.server_type}: Failed to get library items for {user_name} {library_title}"
+                        f"{self.server_type}: Skipping Library {library_title} didn't find just a single type"
                     )
                     continue
 
-                all_types = {
-                    x.get("Type") for x in library_items.get("Items", [])
-                }
-                types = {x for x in all_types if x in ["Movie", "Episode"]}
-
-                if len(types) != 1:
-                    logger.debug(
-                        f"{self.server_type}: Skipping Library {library_title} didn't find just a single type, found {all_types}",
-                    )
-                    continue
-
-                library_type = types.pop()
-
-                library_type = (
-                    "movies" if library_type == "Movie" else "tvshows"
-                )
-
-            if library_type not in ["movies", "tvshows"]:
+            if library_type not in _SUPPORTED_LIBRARY_TYPES:
                 logger.debug(
                     f"{self.server_type}: Skipping Library {library_title} found type {library_type}",
                 )
@@ -324,11 +331,55 @@ class JellyfinEmby:
 
         return libraries
 
+    def _fetch_standalone_watched(
+        self, user_id: str, library_id: str, item_type: Literal["Movie", "Video"]
+    ) -> list[MediaItem] | None:
+        """Fetch played/resumable standalone items (Movie or Video).
+
+        Returns None when a query response is malformed, so a failed read
+        stays unknown instead of looking like an empty history.
+        """
+        items: list[dict[str, Any]] = []
+        for filter_name in ("IsPlayed", "IsResumable"):
+            response = self.query(
+                f"/Users/{user_id}/Items"
+                + f"?ParentId={library_id}&Filters={filter_name}&IncludeItemTypes={item_type}&CollapseBoxSetItems=false&Recursive=True&Fields=ItemCounts,ProviderIds,Path,UserDataLastPlayedDate",
+                "get",
+            )
+            if not isinstance(response, dict) or not isinstance(
+                response.get("Items"), list
+            ):
+                return None
+            items += response.get("Items", [])
+
+        media_items: list[MediaItem] = []
+        for item in items:
+            # Skip if theres no user data which means the item has not been watched
+            if not item.get("UserData"):
+                continue
+            # Skip if theres no media tied to the item
+            if not item.get("MediaSources") and not item.get("Path"):
+                continue
+            # Skip if not watched or watched less than a minute
+            if (
+                item["UserData"].get("Played")
+                or item["UserData"].get("PlaybackPositionTicks", 0) > 600000000
+            ):
+                media_items.append(
+                    get_mediaitem(
+                        self.server_type,
+                        item,
+                        self.app_settings.generate_guids,
+                        self.app_settings.generate_locations,
+                    )
+                )
+        return media_items
+
     def get_user_library_watched(
         self,
         user_name: str,
         user_id: str,
-        library_type: Literal["movies", "tvshows"],
+        library_type: Literal["movies", "tvshows", "homevideos"],
         library_id: str,
         library_title: str,
     ) -> LibraryData | None:
@@ -339,55 +390,23 @@ class JellyfinEmby:
             )
             watched = LibraryData(title=library_title)
 
-            # Movies
+            # Movies and standalone home videos share the same watched-state
+            # shape; only the Jellyfin/Emby item type differs.
             if library_type == "movies":
-                movie_items = []
-                watched_items = self.query(
-                    f"/Users/{user_id}/Items"
-                    + f"?ParentId={library_id}&Filters=IsPlayed&IncludeItemTypes=Movie&CollapseBoxSetItems=false&Recursive=True&Fields=ItemCounts,ProviderIds,Path,UserDataLastPlayedDate",
-                    "get",
+                standalone = self._fetch_standalone_watched(
+                    user_id, library_id, "Movie"
                 )
-
-                if not isinstance(watched_items, dict) or not isinstance(watched_items.get("Items"), list):
+                if standalone is None:
                     return None
+                watched.movies += standalone
 
-                if watched_items and isinstance(watched_items, dict):
-                    movie_items += watched_items.get("Items", [])
-
-                in_progress_items = self.query(
-                    f"/Users/{user_id}/Items"
-                    + f"?ParentId={library_id}&Filters=IsResumable&IncludeItemTypes=Movie&CollapseBoxSetItems=false&Recursive=True&Fields=ItemCounts,ProviderIds,Path,UserDataLastPlayedDate",
-                    "get",
+            if library_type == "homevideos":
+                standalone = self._fetch_standalone_watched(
+                    user_id, library_id, "Video"
                 )
-
-                if not isinstance(in_progress_items, dict) or not isinstance(in_progress_items.get("Items"), list):
+                if standalone is None:
                     return None
-
-                if in_progress_items and isinstance(in_progress_items, dict):
-                    movie_items += in_progress_items.get("Items", [])
-
-                for movie in movie_items:
-                    # Skip if theres no user data which means the movie has not been watched
-                    if not movie.get("UserData"):
-                        continue
-
-                    # Skip if theres no media tied to the movie
-                    if not movie.get("MediaSources") and not movie.get("Path"):
-                        continue
-
-                    # Skip if not watched or watched less than a minute
-                    if (
-                        movie["UserData"].get("Played")
-                        or movie["UserData"].get("PlaybackPositionTicks", 0) > 600000000
-                    ):
-                        watched.movies.append(
-                            get_mediaitem(
-                                self.server_type,
-                                movie,
-                                self.app_settings.generate_guids,
-                                self.app_settings.generate_locations,
-                            )
-                        )
+                watched.movies += standalone
 
             # TV Shows
             if library_type == "tvshows":
@@ -578,14 +597,14 @@ class JellyfinEmby:
                         )
                         continue
 
-                    if library_type != "movies" and library_type != "tvshows":
+                    if library_type not in _SUPPORTED_LIBRARY_TYPES:
                         continue
 
                     # Get watched for user
                     library_data = self.get_user_library_watched(
                         user_name,
                         user_id,
-                        "movies" if library_type == "movies" else "tvshows",
+                        library_type,
                         library_id,
                         library_title,
                     )
@@ -613,6 +632,8 @@ class JellyfinEmby:
         library_name: str,
         library_id: str,
         dryrun: bool,
+        *,
+        library_type: str | None = None,
     ) -> list[WatchedWriteOutcome]:
         outcomes: list[WatchedWriteOutcome] = []
         target_user = normalize_name(user_name)
@@ -658,13 +679,14 @@ class JellyfinEmby:
             f"{self.server_type}: Updating watched for {user_name} in library {library_name}",
         )
 
-        # Update movies.
+        # Update movies and standalone videos
         if library_data.movies:
+            item_type = "Video" if library_type == "homevideos" else "Movie"
             try:
                 jellyfin_search = self.query(
                     f"/Users/{user_id}/Items"
                     + f"?SortBy=SortName&SortOrder=Ascending&Recursive=True&ParentId={library_id}"
-                    + "&Fields=ItemCounts,ProviderIds,Path&IncludeItemTypes=Movie&CollapseBoxSetItems=false",
+                    + f"&Fields=ItemCounts,ProviderIds,Path&IncludeItemTypes={item_type}&CollapseBoxSetItems=false",
                     "get",
                 )
             except Exception as error:  # noqa: BLE001 - Keep SDK discovery and write failures local to this batch.
@@ -1192,14 +1214,28 @@ class JellyfinEmby:
                     )
                     continue
 
+                inferred_library_types: dict[str, str | None] = {}
                 for resolved_library_name, library_id in resolved_libraries:
+                    destination_library_type = library_types.get(library_id)
+                    if not destination_library_type:
+                        if library_id not in inferred_library_types:
+                            try:
+                                inferred_library_types[library_id] = (
+                                    self._infer_library_type(user_id, library_id)
+                                )
+                            except Exception as e:  # noqa: BLE001 - Keep a failed lookup isolated to this destination.
+                                logger.error(
+                                    f"{self.server_type}: Failed to infer library type for {user_name} in {resolved_library_name}, {e}",
+                                )
+                                continue
+                        destination_library_type = inferred_library_types[library_id]
                     if not self.app_settings.should_sync_scope(
                         user,
                         update.source_library,
                         source_server_name,
                         self.server_settings.name,
                         library_type=update.library_data.library_type,
-                        target_library_type=library_types.get(library_id),
+                        target_library_type=destination_library_type,
                     ):
                         continue
                     try:
@@ -1210,6 +1246,7 @@ class JellyfinEmby:
                             resolved_library_name,
                             library_id,
                             dryrun,
+                            library_type=destination_library_type,
                         )
                         if outcomes:
                             write_outcomes.extend(outcomes)

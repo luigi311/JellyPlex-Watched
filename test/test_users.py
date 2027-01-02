@@ -309,11 +309,11 @@ def test_adapters_write_cleanup_pending_fanout_targets(monkeypatch):
     jellyfin_adapter.users = {"alice": "alice-id", "bob": "bob-id"}
     jellyfin_adapter.query = Mock(return_value={
         "Items": [
-            {"Name": "Shows", "Id": "shows-id"},
-            {"Name": "Shows Archive", "Id": "archive-id"},
+            {"Name": "Shows", "Id": "shows-id", "CollectionType": "tvshows"},
+            {"Name": "Shows Archive", "Id": "archive-id", "CollectionType": "tvshows"},
         ]
     })
-    jellyfin_calls: list[tuple[str, str, str]] = []
+    jellyfin_calls: list[tuple[str, str, str, str | None]] = []
 
     def record_jellyfin_write(
         user_name: str,
@@ -322,8 +322,10 @@ def test_adapters_write_cleanup_pending_fanout_targets(monkeypatch):
         library_name: str,
         library_id: str,
         dryrun: bool,
+        *,
+        library_type: str | None = None,
     ) -> list[WatchedWriteOutcome]:
-        jellyfin_calls.append((user_name, user_id, library_name))
+        jellyfin_calls.append((user_name, user_id, library_name, library_type))
         return [
             WatchedWriteOutcome(
                 status="applied",
@@ -341,9 +343,9 @@ def test_adapters_write_cleanup_pending_fanout_targets(monkeypatch):
     jellyfin_updated = jellyfin_adapter.update_watched(pending, "plex-main")
 
     assert sorted(jellyfin_calls) == [
-        ("alice", "alice-id", "Shows Archive"),
-        ("bob", "bob-id", "Shows"),
-        ("bob", "bob-id", "Shows Archive"),
+        ("alice", "alice-id", "Shows Archive", "tvshows"),
+        ("bob", "bob-id", "Shows", "tvshows"),
+        ("bob", "bob-id", "Shows Archive", "tvshows"),
     ]
     assert sorted(
         (outcome.target_user, outcome.target_library)
