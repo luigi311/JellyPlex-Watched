@@ -263,6 +263,33 @@ class JellyfinEmby:
                 )
         return libraries
 
+    def _infer_library_type(self, user_id: str, library_id: str) -> str | None:
+        """Infer a library type from its items when CollectionType is unset."""
+        # Get first 100 items in library
+        library_items = self.query(
+            f"/Users/{user_id}/Items"
+            + f"?ParentId={library_id}&Recursive=True&excludeItemTypes=Folder&limit=100",
+            "get",
+        )
+        if not library_items or not isinstance(library_items, dict):
+            return None
+        fallback_type_mapping = {
+            "Movie": "movies",
+            "Episode": "tvshows",
+            "Video": "homevideos",
+        }
+        types = {
+            x.get("Type")
+            for x in library_items.get("Items", [])
+            if x.get("Type") in fallback_type_mapping
+        }
+        non_video_types = types - {"Video"}
+        if len(non_video_types) == 1:
+            return fallback_type_mapping[next(iter(non_video_types))]
+        if types == {"Video"}:
+            return "homevideos"
+        return None
+
     def get_user_libraries(self, user: tuple[str, str]) -> dict[str, str]:
         """Return supported libraries visible to this specific user."""
         user_name, user_id = user
@@ -285,33 +312,14 @@ class JellyfinEmby:
 
             # If collection type is not set, fallback based on media files
             if not library_type:
-                library_id = library.get("Id")
-                # Get first 100 items in library
-                library_items = self.query(
-                    f"/Users/{user_id}/Items"
-                    + f"?ParentId={library_id}&Recursive=True&excludeItemTypes=Folder&limit=100",
-                    "get",
+                library_type = self._infer_library_type(
+                    user_id, library.get("Id")
                 )
-
-                if not library_items or not isinstance(library_items, dict):
+                if not library_type:
                     logger.debug(
-                        f"{self.server_type}: Failed to get library items for {user_name} {library_title}"
+                        f"{self.server_type}: Skipping Library {library_title} didn't find just a single type"
                     )
                     continue
-
-                all_types = {
-                    x.get("Type") for x in library_items.get("Items", [])
-                }
-                fallback_type_mapping = {"Movie": "movies", "Episode": "tvshows", "Video": "homevideos"}
-                types = {x for x in all_types if x in fallback_type_mapping}
-
-                if len(types) != 1:
-                    logger.debug(
-                        f"{self.server_type}: Skipping Library {library_title} didn't find just a single type, found {all_types}",
-                    )
-                    continue
-
-                library_type = fallback_type_mapping[types.pop()]
 
             if library_type not in _SUPPORTED_LIBRARY_TYPES:
                 logger.debug(
@@ -1206,14 +1214,22 @@ class JellyfinEmby:
                     )
                     continue
 
+                inferred_library_types: dict[str, str | None] = {}
                 for resolved_library_name, library_id in resolved_libraries:
+                    destination_library_type = library_types.get(library_id)
+                    if not destination_library_type:
+                        if library_id not in inferred_library_types:
+                            inferred_library_types[library_id] = (
+                                self._infer_library_type(user_id, library_id)
+                            )
+                        destination_library_type = inferred_library_types[library_id]
                     if not self.app_settings.should_sync_scope(
                         user,
                         update.source_library,
                         source_server_name,
                         self.server_settings.name,
                         library_type=update.library_data.library_type,
-                        target_library_type=library_types.get(library_id),
+                        target_library_type=destination_library_type,
                     ):
                         continue
                     try:
@@ -1224,7 +1240,7 @@ class JellyfinEmby:
                             resolved_library_name,
                             library_id,
                             dryrun,
-                            library_type=library_types.get(library_id),
+                            library_type=destination_library_type,
                         )
                         if outcomes:
                             write_outcomes.extend(outcomes)

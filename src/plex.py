@@ -58,7 +58,7 @@ def extract_guids_from_item(
 
     guids: dict[str, str] = dict(
         guid.id.split("://")
-        for guid in item.guids
+        for guid in getattr(item, "guids", [])
         if guid.id and len(guid.id.strip()) > 0
     )
 

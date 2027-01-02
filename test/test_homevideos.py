@@ -83,15 +83,26 @@ def test_get_user_libraries_fallback_infers_homevideos_from_video_items():
     assert server.get_user_libraries(("alice", "a")) == {"Upload": "homevideos"}
 
 
-def test_get_user_libraries_fallback_skips_mixed_movie_and_video():
+@pytest.mark.parametrize(
+    ("item_types", "expected"),
+    [
+        (["Movie", "Video"], {"Mixed": "movies"}),
+        (["Episode", "Video"], {"Mixed": "tvshows"}),
+        (["Movie", "Episode"], {}),
+        (["Movie", "Episode", "Video"], {}),
+    ],
+)
+def test_get_user_libraries_fallback_preserves_type_with_video_items(
+    item_types, expected
+):
     server = _jellyfin()
     server.query = Mock(
         side_effect=[
             {"Items": [{"Name": "Mixed", "Id": "m"}]},
-            {"Items": [{"Type": "Movie"}, {"Type": "Video"}]},
+            {"Items": [{"Type": item_type} for item_type in item_types]},
         ]
     )
-    assert server.get_user_libraries(("alice", "a")) == {}
+    assert server.get_user_libraries(("alice", "a")) == expected
 
 
 def test_get_user_library_watched_homevideos_fetches_video_items():
@@ -247,6 +258,33 @@ def test_update_watched_passes_destination_homevideos_kind():
     }
 
 
+def test_update_watched_infers_homevideos_without_collection_type():
+    server = _jellyfin(whitelist_library_types=["clip", "homevideos"])
+    server.users = {"alice": "alice-id"}
+    server.query = Mock(
+        side_effect=[
+            {"Items": [{"Name": "Upload", "Id": "upload-id"}]},
+            {"Items": [{"Type": "Video"}]},
+        ]
+    )
+    server.update_user_watched = Mock(return_value=[])
+    updates = [
+        WatchedUpdate(
+            source_user="alice",
+            target_user="alice",
+            source_library="Upload",
+            target_library="Upload",
+            library_data=LibraryData(title="Upload", library_type="clip"),
+        )
+    ]
+    Jellyfin.update_watched(server, updates, "plex-main")
+    server.update_user_watched.assert_called_once()
+    assert server.update_user_watched.call_args.kwargs == {
+        "library_type": "homevideos"
+    }
+    assert "ParentId=upload-id" in server.query.call_args_list[1].args[0]
+
+
 def _plex_with_sections(sections):
     server = object.__new__(Plex)
     server.plex = Mock()
@@ -281,7 +319,6 @@ def _plex_clip(**overrides):
         "isWatched": True,
         "viewOffset": 0,
         "lastViewedAt": datetime(2026, 1, 1, tzinfo=UTC),
-        "guids": [SimpleNamespace(id="plex://clip/1")],
         "locations": ["/upload/video/Holiday.mp4"],
         "ratingKey": 42,
     }
